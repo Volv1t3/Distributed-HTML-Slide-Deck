@@ -71,6 +71,8 @@ ACCOUNTS = {
     "sofia": ("sofia@example.test", "Sofia-Classroom-1", "11111111-1111-4111-8111-111111111111"),
     "mateo": ("mateo@example.test", "Mateo-Classroom-2", "22222222-2222-4222-8222-222222222222"),
     "elena": ("elena@example.test", "Elena-Classroom-3", "33333333-3333-4333-8333-333333333333"),
+    # Stage G demo account; the web UI offers only Santiago and Sofia.
+    "santiago": ("santiago@example.test", "Santiago-Classroom-4", "44444444-4444-4444-8444-444444444444"),
 }
 PASSWORDS = [password for _, password, _ in ACCOUNTS.values()]
 # Earlier-stage scenarios sign in as Sofia; under Stage F she owns what she publishes.

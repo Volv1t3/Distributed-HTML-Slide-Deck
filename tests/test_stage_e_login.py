@@ -310,6 +310,38 @@ class LoginAdmissionTests(unittest.TestCase):
         self.assertNotIn(token, events)
         self.assertEqual(replica._pending_login_proposals, {})
 
+    def test_stage_g_santiago_demo_account_authenticates(self) -> None:
+        replica = self.app()
+        self.elect_and_commit_noop(replica)
+        request = self.request("login-santiago", email="santiago@example.test",
+                               password="Santiago-Classroom-4")
+        done, response = threading.Event(), {}
+        replica._waiting[request.id] = (done, response)
+        self.assertIsNone(replica.on_request(request))
+        self.acknowledge_read(replica)
+        for _ in range(200):
+            threading.Event().wait(0.005)
+            replica.on_tick()
+            issuance = [message for destination, message in self.messages(replica)
+                        if destination == "n2" and message["kind"] == "append_entries"
+                        and any(entry["command"]["operation"] == "issue_access_token"
+                                for entry in message["entries"])]
+            if issuance:
+                break
+        else:
+            self.fail("Santiago's password did not verify")
+        append = issuance[-1]
+        replica.on_message("n2", {
+            "kind": "append_entries_response", "protocol_version": 1,
+            "rpc_id": str(uuid4()), "sender_slot": "n2",
+            "sender_uuid": str(replica.engine.state.peer_bindings["n2"]),
+            "term": 1, "reply_to": append["rpc_id"], "success": True,
+            "match_index": append["entries"][-1]["index"],
+        })
+        self.assertTrue(done.is_set())
+        self.assertEqual(response["result"]["status"], "AUTHENTICATED")
+        self.assertEqual(response["result"]["user_id"], "44444444-4444-4444-8444-444444444444")
+
     def test_unknown_email_and_wrong_password_have_identical_password_gated_outcomes(self) -> None:
         replica = self.app()
         self.elect_and_commit_noop(replica)

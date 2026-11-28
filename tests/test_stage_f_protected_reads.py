@@ -216,7 +216,9 @@ def test_owner_management_reads_deny_quarantined_legacy_decks():
 # Seam 2: App.on_request leader-bound authenticated ReadIndex pipeline
 # ---------------------------------------------------------------------------
 
-class ProtectedReadAppTests(SimulatedRaftHarnessMixin, unittest.TestCase):
+class ProtectedReadHarness(SimulatedRaftHarnessMixin):
+    """Leader/login/publish/read helpers shared by protected-read app tests."""
+
     def setUp(self) -> None:
         self.workspace = tempfile.TemporaryDirectory()
         self.run_dir = Path(self.workspace.name)
@@ -300,6 +302,8 @@ class ProtectedReadAppTests(SimulatedRaftHarnessMixin, unittest.TestCase):
         self.assertTrue(done.is_set(), "protected read produced no reply")
         return response
 
+
+class ProtectedReadAppTests(ProtectedReadHarness, unittest.TestCase):
     def test_owner_reads_preview_through_leader_read_index(self) -> None:
         replica = self._leader()
         owner = self._login(replica, self.owner_id)
@@ -645,9 +649,14 @@ def test_protected_reads_are_linearizable_and_generic_get_stays_eventual():
 
     assert PROTECTED_READ_OPERATIONS == set(CONTENT_READS) | {
         "query_grants", "query_operation_receipt", "query_access_state", "resolve_registered_user",
+        "list_accessible_decks",
     }
-    for op in PROTECTED_READ_OPERATIONS:
+    for op in PROTECTED_READ_OPERATIONS - {"list_accessible_decks"}:
         assert spec.GUARANTEE[op] == "linearizable", op
+    # ADR-021: linearizable in the implementation, but cross-deck, so the
+    # per-deck checker cannot group it.
+    assert spec.GUARANTEE["list_accessible_decks"] == "linearizable_cross_deck"
+    for op in PROTECTED_READ_OPERATIONS:
         assert op in spec.READS, op
     assert spec.GUARANTEE["get"] == "eventual"
     assert "get" in spec.READS

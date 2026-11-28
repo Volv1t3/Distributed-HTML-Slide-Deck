@@ -42,8 +42,26 @@ class AuthCatalogTests(unittest.TestCase):
         self.assertEqual(len(catalog_fingerprint(first)), 64)
         self.assertEqual(
             [user.profile.email for user in first.users],
-            ["elena@example.test", "mateo@example.test", "sofia@example.test"],
+            ["elena@example.test", "mateo@example.test", "santiago@example.test", "sofia@example.test"],
         )
+        # Every documented demo password (including the Stage G Santiago account)
+        # verifies against exactly its own catalog verifier.
+        demo_passwords = {
+            "elena@example.test": b"Elena-Classroom-3",
+            "mateo@example.test": b"Mateo-Classroom-2",
+            "santiago@example.test": b"Santiago-Classroom-4",
+            "sofia@example.test": b"Sofia-Classroom-1",
+        }
+        for user in first.users:
+            verifier = user.verifier
+            derived = hashlib.pbkdf2_hmac(
+                "sha256", demo_passwords[user.profile.email], bytes.fromhex(verifier.salt_hex),
+                verifier.iterations,
+            )
+            self.assertTrue(_hmac.compare_digest(derived.hex(), verifier.hash_hex), user.profile.email)
+        santiago = next(user for user in first.users if user.profile.email == "santiago@example.test")
+        self.assertEqual(str(santiago.profile.user_id), "44444444-4444-4444-8444-444444444444")
+        self.assertEqual(santiago.profile.first_name, "Santiago")
         sofia = next(user for user in first.users if user.profile.email == "sofia@example.test")
         v = sofia.verifier
         salt = bytes.fromhex(v.salt_hex)
@@ -53,6 +71,21 @@ class AuthCatalogTests(unittest.TestCase):
         self.assertFalse(_hmac.compare_digest(bad.hex(), v.hash_hex))
         serialized = repr(initial_auth_state(first, enforced_from_index=1)).lower()
         self.assertNotIn("sofia-classroom-1", serialized)
+
+    def test_operator_override_loads_an_earlier_activated_catalog(self) -> None:
+        current = load_account_catalog()
+        earlier = current.model_dump(mode="json")
+        earlier["users"] = [user for user in earlier["users"]
+                            if user["profile"]["email"] != "santiago@example.test"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "catalog-v1.json"
+            path.write_text(json.dumps(earlier), encoding="utf-8")
+            from unittest.mock import patch
+            with patch.dict("os.environ", {"AUTH_CATALOG_PATH": str(path)}):
+                overridden = load_account_catalog()
+        self.assertEqual(len(overridden.users), len(current.users) - 1)
+        self.assertNotEqual(catalog_fingerprint(overridden), catalog_fingerprint(current))
+        self.assertEqual(load_account_catalog().model_dump(), current.model_dump())
 
     def test_catalog_and_auth_dtos_reject_malformed_identity_data(self) -> None:
         catalog = load_account_catalog()

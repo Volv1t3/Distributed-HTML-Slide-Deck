@@ -1,0 +1,95 @@
+/* Design tokens: a cool, projector-legible page. Amber is reserved for the
+   Raft leader; account colours follow the person, not the seat. */
+:root {
+  --paper: #eef1f4;
+  --surface: #ffffff;
+  --ink: #14202b;
+  --graphite: #5b6b78;
+  --rule: #c9d2da;
+  --santiago: #1f5bd6;
+  --sofia: #c2368a;
+  --signal: #e0a100;
+  --danger: #b3361c;
+
+  --display: "Archivo Variable", "Archivo", system-ui, sans-serif;
+  --body: "Archivo Variable", "Archivo", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", monospace;
+
+  --radius: 6px;
+  font-family: var(--body);
+  font-stretch: 100%;
+  color: var(--ink);
+  background: var(--paper);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+button, input { font: inherit; color: inherit; }
+
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.tone-santiago { --tone: var(--santiago); }
+.tone-sofia { --tone: var(--sofia); }
+.tone-neutral { --tone: var(--graphite); }
+
+.display {
+  font-family: var(--display);
+  font-stretch: 125%;
+  font-weight: 760;
+  letter-spacing: -0.01em;
+}
+
+.eyebrow {
+  font-family: var(--display);
+  font-stretch: 112%;
+  font-size: 0.72rem;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--graphite);
+}
+
+.mono { font-family: var(--mono); font-feature-settings: "zero" 1; }
+
+.button {
+  border: 1.5px solid var(--ink);
+  background: var(--ink);
+  color: var(--surface);
+  border-radius: var(--radius);
+  padding: 0.5rem 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.button:disabled { opacity: 0.5; cursor: progress; }
+.button.quiet { background: transparent; color: var(--ink); }
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+  font-size: 0.85rem;
+  color: var(--graphite);
+}
+.field input {
+  border: 1.5px solid var(--rule);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 0.5rem 0.65rem;
+  color: var(--ink);
+  font-size: 0.95rem;
+}
+.field input:focus-visible { border-color: var(--ink); outline-offset: 0; }
+
+.error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 0.9rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}

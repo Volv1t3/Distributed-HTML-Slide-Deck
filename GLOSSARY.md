@@ -58,7 +58,7 @@ A read served from one replica's locally applied state without a leader round tr
 
 ## Protected Deck Read
 
-A shared-deck read (`get_deck_preview`, `get_slide`, `get_element`, `read_lock_status`, `authoritative_refresh_element`, its `refresh_element` alias) or self-permission discovery (`query_grants`) served only by the current leader after a fresh quorum-confirmed ReadIndex. After the barrier and apply fence, the leader rechecks the caller's bearer and computes the caller's effective access against that applied state before projecting any content. Content reads need `VIEW` or higher and return the same `ACCESS_DENIED` for an inaccessible and an unknown deck; `query_grants` returns `OK/NONE` for both. Followers redirect or fail rather than serve local state.
+A shared-deck read (`get_deck_preview`, `get_slide`, `get_element`, `read_lock_status`, `authoritative_refresh_element`, its `refresh_element` alias) or self-permission discovery (`query_grants`, and the Stage G `list_accessible_decks` listing of every deck where the caller's role is not `NONE`, ADR-021) served only by the current leader after a fresh quorum-confirmed ReadIndex. After the barrier and apply fence, the leader rechecks the caller's bearer and computes the caller's effective access against that applied state before projecting any content. Content reads need `VIEW` or higher and return the same `ACCESS_DENIED` for an inaccessible and an unknown deck; `query_grants` returns `OK/NONE` for both. Followers redirect or fail rather than serve local state.
 
 ## Effective Access
 
