@@ -15,7 +15,9 @@ const SUCCESS = new Set([
 /** Latest cluster snapshot from whichever seat stream delivered it last. */
 export const clusterStore = $state<{ view: ClusterView | null }>({ view: null });
 
-const EVENT_TYPES = ["seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied", "journal"] as const;
+const EVENT_TYPES = [
+  "seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied", "journal", "unavailable",
+] as const;
 
 /** One browser seat: its SSE stream and the state rendered from it. */
 export class SeatSession {

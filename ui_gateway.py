@@ -216,10 +216,13 @@ class Seat:
         # Locks this seat holds and keeps renewing: (deck_id, element_id) -> fencing token.
         self.held_locks: dict[tuple[str, str], int] = {}
         self.online = True
+        # Local copy of committed reads, per deck, so decks open while offline:
+        # deck_id -> {"deck": event, "slides": {slide_id: event}, "locks": {slide_id: event}}.
+        self.cache: dict[str, dict] = {}
 
     def reset_session(self) -> None:
         """Forget per-sign-in state. Journals stay on disk for the account."""
-        self.journals, self.held_locks = {}, {}
+        self.journals, self.held_locks, self.cache = {}, {}, {}
         self.clear_watch()
 
     def clear_watch(self) -> None:
@@ -563,13 +566,19 @@ class Gateway:
         with seat.lock:
             if seat.user is None:
                 return 401, {"status": "NOT_SIGNED_IN"}
+            going_offline = seat.online and not online
+        cached = self.prefetch_for_offline(seat_id) if going_offline else None
+        with seat.lock:
             changed = seat.online != online
             seat.online = online
         if changed:
             self.events.publish("seat", seat.view(), seat_id=seat_id)
             if online:
                 threading.Thread(target=self._resume, args=(seat_id,), daemon=True).start()
-        return 200, {"status": "ONLINE" if online else "OFFLINE", "seat": seat.view()}
+        body = {"status": "ONLINE" if online else "OFFLINE", "seat": seat.view()}
+        if cached is not None:
+            body["decks_saved_for_offline"] = cached
+        return 200, body
 
     def _resume(self, seat_id: str) -> None:
         self.synchronize_journals(seat_id)
@@ -633,12 +642,92 @@ class Gateway:
             seat.snapshots[event_type] = data
         self.events.publish(event_type, data, seat_id=seat.seat_id)
 
+    def _deck_event(self, deck_id: str, preview: dict) -> dict:
+        metadata = preview["metadata"]
+        return {
+            "deck_id": deck_id, "name": metadata["name"],
+            "width_px": metadata["width_px"], "height_px": metadata["height_px"],
+            "owner": self._owner(str(metadata.get("owner_user_id"))),
+            "slide_ids": list(preview["slide_ids"]), "deck_version": preview["deck_version"],
+            "deck_settings_version": preview.get("deck_settings_version", 0),
+            "effective_access": preview["effective_access"], "access_version": preview["access_version"],
+            "applied_index": preview["applied_index"],
+        }
+
+    def _cache(self, seat: Seat, deck_id: str, kind: str, data: dict, slide_id: str | None = None) -> None:
+        with seat.lock:
+            entry = seat.cache.setdefault(deck_id, {"deck": None, "slides": {}, "locks": {}})
+            if kind == "deck":
+                entry["deck"] = data
+            else:
+                entry[kind][slide_id] = data
+
+    def prefetch_for_offline(self, seat_id: str) -> int:
+        """Read every deck this seat can see (preview and all slides) into its local copy.
+
+        Called just before going offline, so any of those decks can then be
+        opened, and any slide shown, without contacting the cluster.
+        """
+        seat = self.seats.get(seat_id)
+        if seat is None or seat.decks is None:
+            return 0
+        decks = [deck["deck_id"] for deck in seat.decks["owned"] + seat.decks["shared"]][:32]
+        cached = 0
+        for deck_id in decks:
+            _, response, _ = self._signed_in_call(seat_id, "get_deck_preview", {"deck_id": deck_id}, retry=False)
+            preview = response.get("result") if response.get("ok") else None
+            if not isinstance(preview, dict) or preview.get("status") != "OK":
+                continue
+            self._cache(seat, deck_id, "deck", self._deck_event(deck_id, preview))
+            for slide_id in preview["slide_ids"]:
+                _, response, _ = self._signed_in_call(
+                    seat_id, "get_slide", {"deck_id": deck_id, "slide_id": slide_id}, retry=False)
+                slide = response.get("result") if response.get("ok") else None
+                if isinstance(slide, dict) and slide.get("status") == "OK":
+                    self._cache(seat, deck_id, "slides", {
+                        "deck_id": deck_id, "slide_id": slide_id, "slide": slide["slide"],
+                        "deck_version": slide["deck_version"], "applied_index": slide["applied_index"],
+                    }, slide_id)
+            cached += 1
+        return cached
+
+    def _serve_cached(self, seat: Seat) -> None:
+        """Offline: show the watched deck from the local copy; never contacts the cluster."""
+
+        with seat.lock:
+            watch = dict(seat.watch) if seat.watch is not None else None
+            entry = seat.cache.get(watch["deck_id"]) if watch else None
+        if watch is None:
+            return
+        deck_id = watch["deck_id"]
+        if entry is None or entry["deck"] is None:
+            self.events.publish("unavailable", {"deck_id": deck_id}, seat_id=seat.seat_id)
+            return
+        deck = entry["deck"]
+        self._emit_watch(seat, watch, "deck", deck)
+        cached_slides = [slide_id for slide_id in deck["slide_ids"] if slide_id in entry["slides"]]
+        slide_id = watch["slide_id"] if watch["slide_id"] in cached_slides else (
+            cached_slides[0] if cached_slides else None)
+        slide = entry["slides"].get(slide_id) if slide_id else None
+        if slide is None:
+            self._emit_watch(seat, watch, "slide", {"deck_id": deck_id, "slide_id": None, "slide": None,
+                                                    "deck_version": deck["deck_version"],
+                                                    "applied_index": deck["applied_index"]})
+            return
+        self._emit_watch(seat, watch, "slide", slide)
+        self._emit_watch(seat, watch, "locks", entry["locks"].get(slide_id) or {
+            "deck_id": deck_id, "slide_id": slide_id, "locks": {}, "applied_index": slide["applied_index"]})
+        self._record_projection(seat, deck_id, deck, slide)
+
     def refresh_watch(self, seat_id: str) -> None:
         """One polling cycle: preview, the viewed slide, then lock status of its elements."""
 
         seat = self.seats.get(seat_id)
-        if seat is None or not seat.online:
-            return  # offline: no protected reads; keep showing the last committed state
+        if seat is None:
+            return
+        if not seat.online:
+            self._serve_cached(seat)  # offline: the local copy, no protected reads
+            return
         with seat.lock:
             watch = dict(seat.watch) if seat.watch is not None else None
             previous_deck = seat.snapshots.get("deck")
@@ -663,16 +752,8 @@ class Gateway:
                                 seat_id=seat_id)
             threading.Thread(target=self.list_decks, args=(seat_id,), daemon=True).start()
             return
-        metadata = preview["metadata"]
-        deck = {
-            "deck_id": deck_id, "name": metadata["name"],
-            "width_px": metadata["width_px"], "height_px": metadata["height_px"],
-            "owner": self._owner(str(metadata.get("owner_user_id"))),
-            "slide_ids": list(preview["slide_ids"]), "deck_version": preview["deck_version"],
-            "deck_settings_version": preview.get("deck_settings_version", 0),
-            "effective_access": preview["effective_access"], "access_version": preview["access_version"],
-            "applied_index": preview["applied_index"],
-        }
+        deck = self._deck_event(deck_id, preview)
+        self._cache(seat, deck_id, "deck", deck)
         # Only a change of this seat's own role is an access event; roster changes for
         # other users also bump access_version but leave this seat's role untouched.
         if previous_deck is not None and previous_deck["effective_access"] != deck["effective_access"]:
@@ -695,10 +776,12 @@ class Gateway:
         slide = read("get_slide", {"slide_id": slide_id})
         if slide is None or slide.get("status") != "OK":
             return  # deleted between reads: the next preview shows the new slide list
-        self._emit_watch(seat, watch, "slide", {
+        slide_event = {
             "deck_id": deck_id, "slide_id": slide_id, "slide": slide["slide"],
             "deck_version": slide["deck_version"], "applied_index": slide["applied_index"],
-        })
+        }
+        self._cache(seat, deck_id, "slides", slide_event, slide_id)
+        self._emit_watch(seat, watch, "slide", slide_event)
         self._record_projection(seat, deck_id, deck, slide)
         locks: dict[str, dict] = {}
         applied = slide["applied_index"]
@@ -721,6 +804,8 @@ class Gateway:
                 held = locks.get(element["element_id"])
                 if key in seat.held_locks and not (held and held["mine"]):
                     seat.held_locks.pop(key, None)
+        self._cache(seat, deck_id, "locks", {"deck_id": deck_id, "slide_id": slide_id, "locks": locks,
+                                             "applied_index": applied}, slide_id)
         self._emit_watch(seat, watch, "locks", {"deck_id": deck_id, "slide_id": slide_id, "locks": locks,
                                                 "applied_index": applied})
 

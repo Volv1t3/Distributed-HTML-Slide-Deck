@@ -74,6 +74,9 @@ export function isShapeKind(kind: string): kind is ShapeKind {
 
 export interface TextForm {
   content: string;
+  /** Preferred families, comma-separated, tried in order before the fallback. */
+  fontFamilies: string;
+  genericFallback: TextConfig["generic_fallback"];
   fontSizePx: number;
   color: string;
   xPx: number;
@@ -100,7 +103,9 @@ export interface ShapeForm {
 
 export function textToForm(config: TextConfig): TextForm {
   return {
-    content: config.content, fontSizePx: fromCenti(config.font_size), color: toColorInput(config.color),
+    content: config.content, fontFamilies: config.font_families.join(", "),
+    genericFallback: config.generic_fallback,
+    fontSizePx: fromCenti(config.font_size), color: toColorInput(config.color),
     xPx: fromCenti(config.x), yPx: fromCenti(config.y), bold: !!config.bold, italic: !!config.italic,
     underline: !!config.underline, strikethrough: !!config.strikethrough, align: config.align ?? "left",
   };
@@ -108,7 +113,8 @@ export function textToForm(config: TextConfig): TextForm {
 
 export function textFromForm(form: TextForm, original: TextConfig): TextConfig {
   const edited: TextConfig = {
-    ...original, content: form.content, font_size: toCenti(form.fontSizePx),
+    ...original, content: form.content, font_families: parseFontFamilies(form.fontFamilies),
+    generic_fallback: form.genericFallback, font_size: toCenti(form.fontSizePx),
     color: fromColorInput(form.color, original.color), x: toCenti(form.xPx), y: toCenti(form.yPx),
   };
   // Optional style fields may be absent (meaning the default); set them only when the
@@ -145,4 +151,13 @@ export function shapeFromForm(kind: string, form: ShapeForm, original: ShapeConf
     fill: fromColorInput(form.fill, original.fill), border_color: fromColorInput(form.borderColor, original.border_color),
     border_style: form.borderStyle, border_thickness: Math.max(0, toCenti(form.borderPx)),
   };
+}
+
+/** "Inter, 'Helvetica Neue'" → ["Inter", "Helvetica Neue"]; the model allows 16 names of up to 120 characters. */
+export function parseFontFamilies(text: string): string[] {
+  return text.split(",")
+    .map((name) => name.trim().replace(/^["']|["']$/g, "").trim())
+    .filter((name) => name.length > 0)
+    .map((name) => name.slice(0, 120))
+    .slice(0, 16);
 }

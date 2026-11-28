@@ -864,6 +864,38 @@ class OfflineTests(EditingFixture):
         last = self.gateway.journal_state("a", self.deck_id)[1]["intentions"][-1]
         self.assertEqual((last["status"], last["lifecycle"]), ("STALE_TOKEN", "REJECTED_FINAL"))
 
+    def test_a_deck_never_opened_online_opens_offline_from_the_local_copy(self) -> None:
+        self.gateway.create_deck("a", "Opened offline")
+        other = next(deck_id for deck_id in FakeClient.decks if deck_id != self.deck_id)
+        second_slide = {"metadata": {"slide_id": str(uuid4()), "background": "#000000FF"}, "elements": []}
+        FakeClient.decks[other]["slides"].append(second_slide)
+        self.gateway.list_decks("a")
+        code, body = self.gateway.set_online("a", False)
+        self.assertEqual((code, body["decks_saved_for_offline"]), (200, 2))
+        before = len(self.all_calls("a"))
+        self.drain_types()
+        self.gateway.set_watch("a", other)
+        time.sleep(0.3)
+        self.assertEqual(self.drain_types(), ["journal", "deck", "slide", "locks"])
+        self.assertEqual(self.gateway.seat("a").snapshots["deck"]["name"], "Opened offline")
+        # Switching slides offline is served from the copy too.
+        self.gateway.set_watch("a", other, second_slide["metadata"]["slide_id"])
+        time.sleep(0.3)
+        self.assertEqual(self.gateway.seat("a").snapshots["slide"]["slide_id"], second_slide["metadata"]["slide_id"])
+        # And the open deck accepts edits, which journal without being sent.
+        _, created = self.gateway.create_element("a", other, second_slide["metadata"]["slide_id"],
+                                                 {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual(created["status"], "PENDING_SYNC")
+        self.assertEqual(self.all_calls("a")[before:], [], "nothing reached the cluster while offline")
+
+    def test_a_deck_with_no_local_copy_reports_unavailable_offline(self) -> None:
+        self.gateway.set_online("a", False)
+        self.gateway.seat("a").cache.clear()
+        self.drain_types()
+        self.gateway.set_watch("a", self.deck_id)
+        time.sleep(0.3)
+        self.assertIn("unavailable", self.drain_types())
+
     def test_switch_events_validation_and_sign_in_resets_online(self) -> None:
         self.gateway.set_online("a", False)
         seat_events = [e for e in iter(lambda: None if self.events.empty() else self.events.get_nowait(), None)

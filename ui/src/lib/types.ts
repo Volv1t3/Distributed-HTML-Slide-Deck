@@ -214,7 +214,9 @@ export type GatewayEvent =
   | { type: "locks"; data: LocksEvent }
   | { type: "access"; data: AccessEvent }
   | { type: "denied"; data: DeniedEvent }
-  | { type: "journal"; data: JournalView };
+  | { type: "journal"; data: JournalView }
+  /** Offline, and this deck has no local copy to show. */
+  | { type: "unavailable"; data: { deck_id: string } };
 
 /** Any gateway JSON response: a status plus operation-specific fields. */
 export interface GatewayResult {

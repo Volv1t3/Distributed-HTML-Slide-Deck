@@ -24,6 +24,8 @@ export interface SeatState {
   removed: RemovedDeck | null;
   /** The open deck's journal: this seat's intentions and its permission gate. */
   journal: JournalView | null;
+  /** Set when this seat is offline and the open deck has no local copy. */
+  unavailable: boolean;
   /** The element this seat is editing; only set while this seat holds its lock. */
   selectedElementId: string | null;
   /** Set when the gateway signed the seat out because the cluster rejected its session. */
@@ -32,6 +34,7 @@ export interface SeatState {
 
 const EMPTY_DECK = {
   deck: null, slide: null, locks: null, accessChange: null, journal: null, selectedElementId: null,
+  unavailable: false,
 } as const;
 
 export function initialSeatState(seatId: SeatId): SeatState {
@@ -99,7 +102,7 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
         ? { ...state, openDeckId: event.data.deck_id }
         : state;
       if (event.data.deck_id !== adopted.openDeckId || stale(adopted.deck, event.data)) return state;
-      return { ...adopted, deck: event.data };
+      return { ...adopted, deck: event.data, unavailable: false };
     }
     case "slide": {
       if (event.data.deck_id !== state.openDeckId || stale(state.slide, event.data)) return state;
@@ -113,6 +116,9 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
       // this seat's own acquire, so it does not end editing; a later save reports expiry.
       const lock = id === null ? undefined : event.data.locks[id];
       return lock && !lock.mine ? { ...next, selectedElementId: null } : next;
+    }
+    case "unavailable": {
+      return event.data.deck_id === state.openDeckId ? { ...state, unavailable: true } : state;
     }
     case "journal": {
       if (event.data.deck_id !== state.openDeckId) return state;

@@ -3,6 +3,8 @@
     diffPatch, isShapeKind, keepsAspect, shapeFromForm, shapeToForm, textFromForm, textToForm,
     type ShapeForm, type TextForm,
   } from "../lib/editing";
+  import { parseFontFamilies } from "../lib/editing";
+  import { resolvedFamily } from "../lib/fonts";
   import type { SeatSession } from "../lib/session.svelte";
   import type { ShapeConfig, SlideElement, TextConfig } from "../lib/types";
 
@@ -25,6 +27,17 @@
       shapeForm = null;
     }
     confirmDelete = false;
+  });
+
+  // ADR-005: say when none of the preferred fonts is installed here.
+  const fontNote = $derived.by(() => {
+    if (!textForm) return null;
+    const families = parseFontFamilies(textForm.fontFamilies);
+    if (families.length === 0) return `Uses the ${textForm.genericFallback} fallback.`;
+    const found = resolvedFamily(families);
+    return found
+      ? `Showing ${found}.`
+      : `None of these fonts is installed in this browser, so it shows the ${textForm.genericFallback} fallback.`;
   });
 
   const label: Record<string, string> = {
@@ -60,6 +73,18 @@
 
   {#if textForm}
     <label class="field wide">Text<textarea bind:value={textForm.content} rows="3"></textarea></label>
+    <div class="fonts">
+      <label class="field family">Fonts, in order of preference
+        <input bind:value={textForm.fontFamilies} placeholder="Archivo, Helvetica Neue" />
+      </label>
+      <label class="field">Fallback
+        <select bind:value={textForm.genericFallback}>
+          <option value="sans-serif">Sans-serif</option><option value="serif">Serif</option>
+          <option value="monospace">Monospace</option>
+        </select>
+      </label>
+    </div>
+    {#if fontNote}<p class="hint" role="status">{fontNote}</p>{/if}
     <div class="grid">
       <label class="field">Size (px)<input type="number" min="1" step="1" bind:value={textForm.fontSizePx} /></label>
       <label class="field">Colour<input type="color" bind:value={textForm.color} /></label>
@@ -126,6 +151,8 @@
   header { display: flex; gap: 0.5rem; align-items: baseline; }
   .version { font-size: 0.75rem; color: var(--graphite); margin-left: auto; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(7.5rem, 1fr)); gap: 0.5rem; }
+  .fonts { display: grid; grid-template-columns: minmax(0, 1fr) 9rem; gap: 0.5rem; }
+  .fonts input, .fonts select { width: 100%; min-width: 0; }
   .grid .field { min-width: 0; }
   .grid input, .grid select { width: 100%; min-width: 0; }
   .wide textarea, .field select {

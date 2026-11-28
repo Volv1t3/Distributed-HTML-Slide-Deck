@@ -46,8 +46,12 @@
     </div>
   {:else if !state.openDeckId}
     <p class="placeholder">Choose a deck to open it.</p>
+  {:else if !deck && state.unavailable}
+    <p class="placeholder">
+      This deck has no offline copy on this seat, so it can't open while offline. Go online to open it.
+    </p>
   {:else if !deck}
-    <p class="placeholder">Reading the deck from the leader…</p>
+    <p class="placeholder">{session.online ? "Reading the deck from the leader…" : "Opening this seat's offline copy…"}</p>
   {:else}
     <header>
       <span class="eyebrow">Open deck</span>

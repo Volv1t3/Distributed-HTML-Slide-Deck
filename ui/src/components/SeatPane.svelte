@@ -65,8 +65,9 @@
   {#if error}<p class="error pad" role="alert">{error}</p>{/if}
   {#if seat.user && !session.online}
     <p class="offline-banner" role="status">
-      Offline. Edits are kept in this seat's journal and sent, in order, when you go online. Elements you were
-      already editing stay editable; new selections wait for the cluster.
+      Offline. Decks open from this seat's local copy, saved when it went offline. Edits are kept in this
+      seat's journal and sent, in order, when you go online. Elements you were already editing stay editable;
+      new selections wait for the cluster.
     </p>
   {/if}
 
