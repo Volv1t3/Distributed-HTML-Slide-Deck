@@ -5,6 +5,9 @@
   import type { SeatSession } from "../lib/session.svelte";
   import EditToolbar from "./EditToolbar.svelte";
   import JournalPanel from "./JournalPanel.svelte";
+  import ReviewPanel from "./ReviewPanel.svelte";
+  import SharingPanel from "./SharingPanel.svelte";
+  import { needsReview } from "../lib/review";
   import PropertyPanel from "./PropertyPanel.svelte";
   import RoleBadge from "./RoleBadge.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
@@ -43,6 +46,10 @@
       <span class="eyebrow">Access removed</span>
       <h3 class="deck-title">{state.removed.name}</h3>
       <p>You no longer have access to this deck, so its content is hidden. The owner can share it with you again.</p>
+      {#if state.removed.preserved}
+        <p class="kept"><strong>{state.removed.preserved} edit{state.removed.preserved === 1 ? "" : "s"} preserved</strong> in this
+          seat's journal. If access returns, you can review each one before anything is sent.</p>
+      {/if}
     </div>
   {:else if !state.openDeckId}
     <p class="placeholder">Choose a deck to open it.</p>
@@ -86,6 +93,7 @@
     {#if !controls.canEdit}
       <p class="notice quiet">You can view this deck. Editing is turned off.</p>
     {/if}
+    {#if !deck.draft && needsReview(state.journal)}<ReviewPanel {session} deckId={deck.deck_id} />{/if}
 
     <SlideRail slideIds={deck.slide_ids} current={currentSlideId(state)} onSelect={(id) => session.selectSlide(id)} />
     {#if controls.canEdit}<EditToolbar {session} />{/if}
@@ -116,6 +124,7 @@
         <p class="placeholder">Select an element to edit it. Selecting takes its lock, so others see it's yours.</p>
       {/if}
       {#if controls.canEdit}<SettingsPanel {session} />{/if}
+      {#if controls.canManageSharing && !deck.draft && session.online}<SharingPanel {session} deckId={deck.deck_id} />{/if}
       {#if !deck.draft}<JournalPanel {session} />{/if}
     {:else if deck.slide_ids.length === 0}
       <p class="placeholder">This deck has no slides.</p>
@@ -164,4 +173,5 @@
   }
   .removed .eyebrow { color: var(--danger); }
   .removed p { margin: 0; font-size: 0.9rem; color: var(--graphite); }
+  .removed .kept { margin-top: 0.5rem; color: var(--ink); }
 </style>

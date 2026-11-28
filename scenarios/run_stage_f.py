@@ -26,7 +26,7 @@ if str(ROOT / "scenarios") not in sys.path:
 SCENARIOS = (
     "stage_f_sharing", "stage_f_partition", "stage_f_failover", "stage_f_legacy",
     # Stage G reuses the Stage F clean-cluster and v3-fence setup.
-    "stage_g_deck_listing",
+    "stage_g_deck_listing", "stage_g_ui_gateway",
 )
 UPGRADE_SCENARIOS = {"stage_f_legacy"}
 # Completed Stage E release on master (PR #52); the Stage F specification baseline.

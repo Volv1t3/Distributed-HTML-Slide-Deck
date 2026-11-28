@@ -77,7 +77,7 @@ describe("deck content events", () => {
     expect(state.openDeckId).toBeNull();
     expect(state.deck).toBeNull();
     expect(state.slide).toBeNull();
-    expect(state.removed).toEqual({ deck_id: "d1", name: "Shared plan" });
+    expect(state.removed).toMatchObject({ deck_id: "d1", name: "Shared plan" });
     // A late deck event must not resurrect it.
     expect(apply(state, { type: "deck", data: deckView(12) }).openDeckId).toBeNull();
   });

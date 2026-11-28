@@ -1,7 +1,17 @@
 <script lang="ts">
+  import { api } from "../lib/api";
+  import { describeStatus } from "../lib/messages";
   import type { ClusterView, Replica } from "../lib/types";
 
   let { view, connected }: { view: ClusterView | null; connected: boolean } = $props();
+
+  let chaosMessage = $state<string | null>(null);
+  let minority = $state("n1");
+
+  async function chaos(body: { action: string; target?: string; minority?: string }): Promise<void> {
+    const result = await api.chaos(body);
+    chaosMessage = result.status === "OK" ? `Ran: chaos.py ${result.command}` : describeStatus(result.status);
+  }
 
   function roleLabel(replica: Replica): string {
     if (!replica.reachable) return "No answer";
@@ -48,9 +58,31 @@
             </dl>
             {#if replica.auth_ready === false}<span class="note">accounts loading</span>{/if}
           {/if}
+          {#if view.chaos_enabled}
+            <span class="faults">
+              {#if replica.reachable}
+                <button type="button" onclick={() => chaos({ action: "kill", target: replica.slot })}>Kill</button>
+                <button type="button" onclick={() => chaos({ action: "pause", target: replica.slot })}>Pause</button>
+              {:else}
+                <button type="button" onclick={() => chaos({ action: "start", target: replica.slot })}>Restart</button>
+              {/if}
+            </span>
+          {/if}
         </li>
       {/each}
     </ol>
+    {#if view.chaos_enabled}
+      <div class="chaos" aria-label="Fault controls">
+        <span class="eyebrow">Faults</span>
+        <button type="button" onclick={() => chaos({ action: "kill", target: "leader" })}>Kill the leader</button>
+        <label>Partition <select bind:value={minority}>
+          {#each view.replicas as replica (replica.slot)}<option value={replica.slot}>{replica.slot} alone</option>{/each}
+        </select></label>
+        <button type="button" onclick={() => chaos({ action: "partition", minority })}>Apply partition</button>
+        <button type="button" onclick={() => chaos({ action: "heal" })}>Heal everything</button>
+        {#if chaosMessage}<span class="mono done">{chaosMessage}</span>{/if}
+      </div>
+    {/if}
   {/if}
 </section>
 
@@ -109,6 +141,15 @@
   .numbers dt { color: var(--graphite); }
   .numbers dd { margin: 0; font-weight: 500; }
   .note { grid-area: note; font-size: 0.78rem; color: var(--graphite); }
+  .lane { grid-template-areas: "slot role" "slot numbers" "slot note" "slot faults"; }
+  .faults { grid-area: faults; display: flex; gap: 0.3rem; margin-top: 0.2rem; }
+  .faults button, .chaos button {
+    font-size: 0.75rem; padding: 0.15rem 0.5rem; border: 1.5px solid var(--danger); color: var(--danger);
+    background: var(--surface); border-radius: 4px; cursor: pointer;
+  }
+  .chaos { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.6rem; font-size: 0.85rem; }
+  .chaos select { border: 1.5px solid var(--rule); border-radius: 4px; padding: 0.1rem 0.3rem; }
+  .done { font-size: 0.75rem; color: var(--graphite); }
 
   /* The one animation: a committed entry briefly lights the commit index. */
   .tick { animation: tick 900ms ease-out; border-radius: 3px; }

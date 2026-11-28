@@ -5,7 +5,7 @@ import {
   applySeatEvent, currentSlideId, initialSeatState, isOpenDraft, openDeckState, selectedElement,
   selectElementState, selectSlideState, type SeatState,
 } from "./seatState";
-import type { ClusterView, EditResult, GatewayEvent, SeatId, SeatView } from "./types";
+import type { ActivityEntry, ClusterView, EditResult, GatewayEvent, SeatId, SeatView } from "./types";
 
 const SUCCESS = new Set([
   "CREATED_AND_LOCKED", "LOCK_ACQUIRED", "ALREADY_HELD", "RELEASED", "SAVED", "DELETED", "CREATED",
@@ -17,6 +17,7 @@ export const clusterStore = $state<{ view: ClusterView | null }>({ view: null })
 
 const EVENT_TYPES = [
   "seat", "cluster", "decks", "drafts", "deck", "slide", "locks", "access", "denied", "journal", "unavailable",
+  "activity",
 ] as const;
 
 /** One browser seat: its SSE stream and the state rendered from it. */
@@ -27,6 +28,8 @@ export class SeatSession {
   /** Outcome of this seat's last edit, in plain words. */
   editMessage = $state<{ text: string; ok: boolean } | null>(null);
   busy = $state(false);
+  /** Gateway calls for this seat, newest first (at most 50). */
+  activity = $state<ActivityEntry[]>([]);
   #source: EventSource | null = null;
 
   constructor(id: SeatId) {
@@ -58,6 +61,12 @@ export class SeatSession {
   handle(event: GatewayEvent): void {
     if (event.type === "cluster") {
       clusterStore.view = event.data;
+      return;
+    }
+    if (event.type === "activity") {
+      const seen = new Set(this.activity.map((entry) => entry.id));
+      const fresh = event.data.entries.filter((entry) => !seen.has(entry.id)).reverse();
+      this.activity = [...fresh, ...this.activity].slice(0, 50);
       return;
     }
     this.state = applySeatEvent(this.state, event);

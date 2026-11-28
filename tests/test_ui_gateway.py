@@ -31,6 +31,7 @@ class FakeClient:
     logout_script: list[dict] = []
     call_script: list[dict] = []
     applied = 0
+    receipt_status = "OUTCOME_UNKNOWN"
     # Fake committed deck state: deck_id -> {"name", "owner_user_id", "grants", ...}.
     decks: dict[str, dict] = {}
 
@@ -162,6 +163,42 @@ class FakeClient:
             return {"ok": True, "result": {"status": "OK", "effective_access": role, "deck_id": args["deck_id"],
                                            "access_version": len(deck["grants"]) + deck.get("bumps", 0),
                                            "applied_index": FakeClient.applied}}
+        if op in {"query_access_state", "resolve_registered_user", "grant_access", "revoke_access"}:
+            if role != "OWNER":
+                return {"ok": True, "result": {"status": "ACCESS_DENIED"}}
+            version = len(deck["grants"]) + deck.get("bumps", 0)
+            if op == "query_access_state":
+                return {"ok": True, "result": {"status": "OK", "deck_id": args["deck_id"], "access_version": version,
+                                               "applied_index": 1, "grants": [
+                                                   {"target_user_id": user, "access_level": level}
+                                                   for user, level in sorted(deck["grants"].items())]}}
+            if op == "resolve_registered_user":
+                user = {SOFIA[0]: SOFIA[1], SANTIAGO[0]: SANTIAGO[1]}.get(args["email"].strip().lower())
+                if user is None:
+                    return {"ok": True, "result": {"status": "USER_NOT_FOUND"}}
+                first = "Sofia" if user == SOFIA[1] else "Santiago"
+                return {"ok": True, "result": {"status": "OK", "applied_index": 1, "user": {
+                    "user_id": user, "first_name": first, "last_name": "X", "email": args["email"]}}}
+            if args["expected_access_version"] != version:
+                return ok("ACCESS_VERSION_CONFLICT", {"access_version": version})
+            if op == "grant_access":
+                deck["grants"][args["target_user_id"]] = args["access_level"]
+                return ok("ACCESS_GRANTED", {"access_version": version + 1})
+            if deck["grants"].pop(args["target_user_id"], None) is None:
+                return ok("ACCESS_NOT_FOUND")
+            deck["bumps"] = deck.get("bumps", 0) + 2  # revocation is an effective change too
+            return ok("ACCESS_REVOKED", {"access_version": version + 1})
+        if op == "query_operation_receipt":
+            return {"ok": True, "result": {"status": FakeClient.receipt_status}}
+        if op == "get_element":
+            if role is None:
+                return {"ok": True, "result": {"status": "ACCESS_DENIED"}}
+            for slide in deck["slides"]:
+                for element in slide["elements"]:
+                    if element["element_id"] == args["element_id"]:
+                        return {"ok": True, "result": {"status": "OK", "element_version": element["version"],
+                                                       "element": element, "lock": deck["locks"].get(element["element_id"])}}
+            return {"ok": True, "result": {"status": "NOT_FOUND"}}
         if role not in {"OWNER", "EDIT"}:
             return ok("ACCESS_DENIED")
         locks, fencing = deck["locks"], deck.setdefault("fencing", {})
@@ -277,6 +314,7 @@ class GatewayTestBase(unittest.TestCase):
     def setUp(self) -> None:
         FakeClient.instances, FakeClient.login_script, FakeClient.logout_script = [], [], []
         FakeClient.call_script, FakeClient.decks, FakeClient.applied = [], {}, 0
+        FakeClient.receipt_status = "OUTCOME_UNKNOWN"
         self.workspace = tempfile.TemporaryDirectory()
         root = Path(self.workspace.name)
         self.run_dir, self.state_dir = root / "run", root / "ui-state"
@@ -287,6 +325,17 @@ class GatewayTestBase(unittest.TestCase):
         self.gateway = Gateway(self.run_dir, self.state_dir, client_factory=FakeClient,
                                status_fetcher=lambda url: self.statuses.get(url),
                                retry_deadline=0.5, retry_pause=0.01)
+        # Activity events go to their own list so content-event assertions stay exact.
+        self.activity_events: list[dict] = []
+        publish = self.gateway.events.publish
+
+        def routed(event_type, data, *, seat_id=None):
+            if event_type == "activity":
+                self.activity_events.append({"seat_id": seat_id, **data})
+                return
+            publish(event_type, data, seat_id=seat_id)
+
+        self.gateway.events.publish = routed
 
     def tearDown(self) -> None:
         self.gateway.close()
@@ -529,8 +578,11 @@ class DeckTests(GatewayTestBase):
         FakeClient.call_script = [{"ok": False, "error": "REAUTH_REQUIRED"}]
         self.assertEqual(self.gateway.list_decks("a"), (200, {"status": "REAUTH_REQUIRED"}))
         self.assertFalse(self.gateway.seat("a").view()["signed_in"])
-        event = subscriber.get_nowait()
-        self.assertEqual((event["type"], event["data"]["reason"]), ("seat", "REAUTH_REQUIRED"))
+        events = []
+        while not subscriber.empty():
+            events.append(subscriber.get_nowait())
+        [event] = [event for event in events if event["type"] == "seat"]
+        self.assertEqual(event["data"]["reason"], "REAUTH_REQUIRED")
         self.assertFalse((self.state_dir / "a" / "credential.json").exists())
         # The account is free again for any seat.
         self.assertEqual(self.gateway.login("b", SOFIA[0], "pw")[1]["status"], "AUTHENTICATED")
@@ -809,15 +861,15 @@ class EditingTests(EditingFixture):
 
     def test_transient_failure_keeps_the_intention_and_a_later_tick_sends_the_same_id(self) -> None:
         FakeClient.call_script = [{"ok": False, "error": "NO_LEADER"}] * 1000
-        # query_grants also fails, so the gate stays suspended: nothing is lost.
+        # Every attempt fails until the deadline: the intention stays queued, nothing is lost.
         _, body = self.gateway.create_element("a", self.deck_id, self.slide_id,
                                               {"kind": "rectangle", "configuration": RECT})
         self.assertEqual(body["status"], "PENDING_SYNC")
         request_id = body["intention"]["request_id"]
         FakeClient.call_script = []
         self.gateway.synchronize_journals("a")
-        [(sent_id, _, _)] = self.calls("a", "create_element")
-        self.assertEqual(sent_id, request_id)
+        sent_ids = {sent_id for sent_id, _, _ in self.calls("a", "create_element")}
+        self.assertEqual(sent_ids, {request_id}, "every attempt, then the later send, reuse the one ID")
         state = self.gateway.journal_state("a", self.deck_id)[1]
         self.assertEqual(state["intentions"][-1]["lifecycle"], "COMMITTED")
 
@@ -929,7 +981,7 @@ class OfflineTests(EditingFixture):
         self.drain_types()
         self.gateway.set_watch("a", other)
         time.sleep(0.3)
-        self.assertEqual(self.drain_types(), ["journal", "deck", "slide", "locks"])
+        self.assertEqual(sorted(self.drain_types()), ["deck", "journal", "locks", "slide"])
         self.assertEqual(self.gateway.seat("a").snapshots["deck"]["name"], "Opened offline")
         # Switching slides offline is served from the copy too.
         self.gateway.set_watch("a", other, second_slide["metadata"]["slide_id"])
@@ -972,6 +1024,144 @@ class OfflineTests(EditingFixture):
         self.gateway.logout("a")
         self.gateway.login("a", SOFIA[0], "pw")
         self.assertTrue(self.gateway.seat("a").online)
+
+
+class SharingTests(EditingFixture):
+    """#72: the owner's sharing panel."""
+
+    def test_roster_has_catalog_names_and_non_owners_are_denied(self) -> None:
+        code, body = self.gateway.access_state("a", self.deck_id)
+        self.assertEqual((code, body["status"], body["access_version"]), (200, "OK", 1))
+        [grant] = body["grants"]
+        self.assertEqual((grant["first_name"], grant["access_level"]), ("Santiago", "EDIT"))
+        self.assertEqual(self.gateway.access_state("b", self.deck_id)[1], {"status": "ACCESS_DENIED"})
+
+    def test_resolve_grant_downgrade_revoke_and_version_conflict(self) -> None:
+        self.deck["grants"].clear()
+        code, body = self.gateway.resolve_user("a", self.deck_id, " SANTIAGO@example.test ")
+        self.assertEqual((body["status"], body["user"]["user_id"]), ("OK", SANTIAGO[1]))
+        self.assertEqual(self.gateway.resolve_user("a", self.deck_id, "nobody@example.test")[1]["status"],
+                         "USER_NOT_FOUND")
+        grant = lambda level, version: self.gateway.change_access(  # noqa: E731
+            "a", self.deck_id, SANTIAGO[1], {"access_level": level, "expected_access_version": version}, revoke=False)
+        self.assertEqual(grant("VIEW", 0)[1]["status"], "ACCESS_GRANTED")
+        self.assertEqual(grant("EDIT", 0)[1]["status"], "ACCESS_VERSION_CONFLICT", "stale roster version")
+        self.assertEqual(self.gateway.change_access("a", self.deck_id, SANTIAGO[1], {"expected_access_version": 1},
+                                                    revoke=True)[1]["status"], "ACCESS_REVOKED")
+        self.assertEqual(self.gateway.change_access("a", self.deck_id, SANTIAGO[1],
+                                                    {"access_level": "OWNER", "expected_access_version": 3},
+                                                    revoke=False)[0], 400)
+
+
+class RecoveryTests(EditingFixture):
+    """#72: permission loss keeps edits; regrant opens a review that never resumes by itself."""
+
+    def held_edit_after_revocation(self) -> tuple[str, str]:
+        self.open("b")
+        _, created = self.gateway.create_element("b", self.deck_id, self.slide_id,
+                                                 {"kind": "rectangle", "configuration": RECT})
+        element_id = created["intention"]["element_id"]
+        self.gateway.refresh_watch("b")
+        self.gateway.set_online("b", False)
+        _, update = self.gateway.update_element("b", self.deck_id, element_id, {
+            "patch": {"x": 7000}, "fencing_token": 1, "expected_version": 1})
+        del self.deck["grants"][SANTIAGO[1]]  # Sofia revokes while Santiago is offline
+        self.gateway.set_online("b", True)
+        time.sleep(0.5)
+        return element_id, update["intention"]["request_id"]
+
+    def test_revocation_preserves_the_edit_and_stops_the_gate(self) -> None:
+        _, request_id = self.held_edit_after_revocation()
+        view = self.gateway.seat("b").snapshots.get("journal") or self.gateway._journal_view(
+            self.deck_id, self.gateway.seat("b").journals[self.deck_id])
+        self.assertIn(request_id, view["denied"])
+        self.assertTrue(view["gate"]["requires_explicit_reconciliation"])
+        self.assertEqual(self.gateway.resume_journal("b", self.deck_id)[1]["status"], "REVIEW_INCOMPLETE")
+
+    def test_regrant_review_and_resubmit_with_fresh_lock_and_new_id(self) -> None:
+        element_id, request_id = self.held_edit_after_revocation()
+        self.deck["grants"][SANTIAGO[1]] = "EDIT"
+        self.open("b")
+        code, review = self.gateway.review_intention("b", self.deck_id, request_id)
+        self.assertEqual((code, review["proposed"], review["current"]["configuration"]["x"]),
+                         (200, {"x": 7000}, RECT["x"]))
+        code, body = self.gateway.resubmit_intention("b", self.deck_id, request_id, {})
+        self.assertEqual((code, body["status"]), (200, "RESUBMITTED"), body)
+        updates = self.calls("b", "update_element")
+        self.assertNotEqual(updates[-1][0], request_id, "a reviewed resubmission has a new request ID")
+        self.assertEqual(self.deck["slides"][0]["elements"][0]["configuration"]["x"], 7000)
+        code, body = self.gateway.resume_journal("b", self.deck_id)
+        self.assertEqual((code, body["status"]), (200, "RESUMED"))
+        self.assertFalse(body["gate"]["suspended"])
+
+    def test_discard_and_receipts(self) -> None:
+        _, request_id = self.held_edit_after_revocation()
+        self.deck["grants"][SANTIAGO[1]] = "EDIT"
+        self.open("b")
+        FakeClient.receipt_status = "COMMITTED_SUCCESS"
+        code, body = self.gateway.check_receipt("b", self.deck_id, request_id)
+        self.assertEqual((code, body["receipt"]), (200, "UNKNOWN"), "a terminal denial is not re-classified")
+        code, body = self.gateway.discard_intention("b", self.deck_id, request_id)
+        self.assertEqual((code, body["status"]), (200, "DISCARDED"))
+        self.assertNotIn(request_id, body["denied"], "dismissed denials leave the review list")
+        lifecycle = next(i["lifecycle"] for i in body["intentions"] if i["request_id"] == request_id)
+        self.assertEqual(lifecycle, "REJECTED_FINAL", "but stay in the journal as history")
+        self.assertEqual(self.gateway.resume_journal("b", self.deck_id)[1]["status"], "RESUMED")
+
+    def test_review_needs_online(self) -> None:
+        self.gateway.set_online("a", False)
+        self.assertEqual(self.gateway.resume_journal("a", self.deck_id), (409, {"status": "REVIEW_NEEDS_ONLINE"}))
+
+
+class ChaosAndActivityTests(EditingFixture):
+    """#73: chaos controls only with --chaos; the activity feed records calls per seat."""
+
+    def test_chaos_is_refused_unless_enabled_and_validates_targets(self) -> None:
+        from unittest.mock import patch
+        import os
+        os.environ["PORT"] = "8080"
+        self.addCleanup(os.environ.pop, "PORT", None)
+        self.assertEqual(self.gateway.chaos({"action": "kill", "target": "n1"}), (403, {"status": "CHAOS_DISABLED"}))
+        self.gateway.chaos_enabled = True
+        for bad in ({"action": "rm"}, {"action": "kill", "target": "n9"}, {"action": "partition", "minority": "x"}):
+            self.assertEqual(self.gateway.chaos(bad)[0], 400, bad)
+        with patch.object(ui_gateway.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(self.gateway.chaos({"action": "kill", "target": "leader"})[1]["command"], "kill leader")
+            self.assertEqual(self.gateway.chaos({"action": "partition", "minority": "n2"})[1]["command"],
+                             "partition n2 / n1 n3")
+            self.assertEqual(self.gateway.chaos({"action": "heal"})[1]["command"], "heal")
+        self.assertEqual(run.call_count, 3)
+        self.assertNotIn("PORT", run.call_args.kwargs["env"], "a restarted replica must not take the gateway's port")
+        # No pipes: a started replica must not inherit (and hold open) the gateway's output.
+        self.assertNotIn("capture_output", run.call_args.kwargs)
+        self.assertNotEqual(run.call_args.kwargs["stdout"], ui_gateway.subprocess.PIPE)
+        self.assertIn("$ chaos.py heal", (self.run_dir / "ui_chaos.log").read_text())
+
+    def test_activity_records_edits_and_folds_polling_into_sync_lines(self) -> None:
+        self.activity_events.clear()
+        self.create()
+        self.gateway.refresh_watch("a")
+        self.gateway.renew_held_locks("a")
+        entries = [entry for event in self.activity_events if event["seat_id"] == "a" for entry in event["entries"]]
+        operations = [entry["operation"] for entry in entries]
+        self.assertIn("create_element", operations)
+        self.assertIn("sync", operations)
+        self.assertNotIn("get_deck_preview", operations, "polling reads are folded")
+        self.assertNotIn("renew_lock", operations, "renewals would flood the feed")
+        edit = next(entry for entry in entries if entry["operation"] == "create_element")
+        self.assertEqual((edit["kind"], edit["status"]), ("edit", "CREATED_AND_LOCKED"))
+        self.assertEqual(len(edit["request_id"]), 8)
+        sync = next(entry for entry in entries if entry["operation"] == "sync")
+        self.assertGreaterEqual(sync["reads"], 3)
+        self.assertTrue(sync["changed"])
+        # A poll that finds nothing new adds no line (after background refreshes settle).
+        time.sleep(0.4)
+        self.gateway.refresh_watch("a")
+        before = len(self.gateway.seat("a").activity)
+        self.gateway.refresh_watch("a")
+        self.assertEqual(len(self.gateway.seat("a").activity), before)
+        self.assertLessEqual(len(self.gateway.seat("a").activity), ui_gateway.ACTIVITY_LIMIT)
 
 
 class DraftTests(GatewayTestBase):

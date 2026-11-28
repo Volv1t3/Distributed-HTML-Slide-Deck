@@ -5,6 +5,7 @@
   import type { SeatSession } from "../lib/session.svelte";
   import type { SeatView } from "../lib/types";
   import DeckList from "./DeckList.svelte";
+  import ActivityFeed from "./ActivityFeed.svelte";
   import DeckView from "./DeckView.svelte";
   import LoginPicker from "./LoginPicker.svelte";
 
@@ -77,6 +78,7 @@
     {:else}
       <DeckList {session} />
       <DeckView {session} />
+      <div class="feed-row"><ActivityFeed {session} /></div>
     {/if}
   </div>
 </article>
@@ -139,6 +141,7 @@
   }
   .pane-body:has(> :global(form.login)) { grid-template-columns: 1fr; }
   .pane-body > :global(*) { min-width: 0; }
+  .feed-row { grid-column: 1 / -1; }
   /* Side by side only when the pane itself is wide; otherwise the canvas gets the full width. */
   @container (max-width: 60rem) {
     .pane-body { grid-template-columns: 1fr; }

@@ -177,6 +177,8 @@ export interface AccessEvent {
 export interface DeniedEvent {
   deck_id: string;
   status: string;
+  /** This seat's journal for the deck at the moment access was lost: what was kept. */
+  journal?: JournalView | null;
 }
 
 export type Lifecycle =
@@ -205,6 +207,31 @@ export interface JournalView {
   intentions: IntentionSummary[];
   /** The outbox's local-only view of what is not yet committed. */
   speculative?: { pending_element_creations: { element_id: string; slide_id: string }[]; pending_slide_deletions: string[] };
+  /** Intentions whose masked denial needs a receipt to classify. */
+  receipt_required?: string[];
+  /** Edits the cluster denied after access was lost, not yet reviewed. */
+  denied?: string[];
+}
+
+/** One gateway call made for a seat (activity feed). */
+export interface ActivityEntry {
+  id: number;
+  at: number;
+  kind: "edit" | "read" | "sync" | "auth";
+  operation: string;
+  request_id: string | null;
+  status: string;
+  replica: string | null;
+  latency_ms: number;
+  reads?: number;
+}
+
+export interface Grant {
+  user_id: string;
+  first_name: string | null;
+  last_name: string | null;
+  email: string | null;
+  access_level: "VIEW" | "EDIT";
 }
 
 /** The gateway's answer to an edit: the journaled intention and, once sent, the cluster's result. */
@@ -225,6 +252,8 @@ export type GatewayEvent =
   | { type: "access"; data: AccessEvent }
   | { type: "denied"; data: DeniedEvent }
   | { type: "journal"; data: JournalView }
+  | { type: "activity"; data: { entries: ActivityEntry[] } }
+  | { type: "chaos"; data: { action: string; ok: boolean } }
   /** Offline, and this deck has no local copy to show. */
   | { type: "unavailable"; data: { deck_id: string } };
 

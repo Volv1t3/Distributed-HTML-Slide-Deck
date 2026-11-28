@@ -10,6 +10,9 @@ stream. The gateway adds no business rules: the cluster stays the authority.
 from __future__ import annotations
 
 import argparse
+from collections import deque
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from copy import deepcopy
@@ -43,6 +46,8 @@ DECK_LIST_POLL_INTERVAL = 2.0
 VIEW_POLL_INTERVAL = 0.5
 LOCK_RENEWAL_INTERVAL = float(os.environ.get("LOCK_RENEWAL_INTERVAL", "3.0"))
 JOURNAL_EVENT_LIMIT = 50
+ACTIVITY_LIMIT = 50
+CHAOS_ACTIONS = frozenset({"kill", "start", "pause", "heal", "partition"})
 # Event types derived from a seat's watched deck; cached so a reconnecting stream
 # can be sent the current state straight away.
 WATCH_EVENTS = ("deck", "slide", "locks", "journal")
@@ -217,6 +222,9 @@ class Seat:
         # Locks this seat holds and keeps renewing: (deck_id, element_id) -> fencing token.
         self.held_locks: dict[tuple[str, str], int] = {}
         self.online = True
+        # Gateway calls made for this seat, newest last (spec decision 35).
+        self.activity: deque = deque(maxlen=ACTIVITY_LIMIT)
+        self.emitted = 0  # content events sent to this seat; tells a poll that changed something
         # Private local drafts (ADR-012): last published ``drafts`` event and, per draft,
         # a strictly increasing revision used as the events' applied_index.
         self.drafts: dict | None = None
@@ -281,6 +289,9 @@ class Gateway:
             (seat.directory / "credential.json").unlink(missing_ok=True)
             self.seats[seat_id] = seat
         self._last_cluster: dict | None = None
+        self._activity_ids = 0
+        # Its own lock: activity is recorded from paths that already hold a seat lock.
+        self._activity_lock = threading.Lock()
         self._stop = threading.Event()
         self._pollers: list[threading.Thread] = []
 
@@ -310,7 +321,7 @@ class Gateway:
             for seat in self.seats.values():
                 if seat.user is not None and seat.online and self.events.subscriber_count(seat.seat_id):
                     try:
-                        self.list_decks(seat.seat_id)
+                        self.list_decks(seat.seat_id, quiet=True)
                     except Exception:  # one seat's failure must not stop the poller
                         pass
             self._stop.wait(DECK_LIST_POLL_INTERVAL)
@@ -353,7 +364,10 @@ class Gateway:
     def refresh_cluster(self) -> dict:
         """Read every replica and publish a ``cluster`` event when anything changed."""
 
-        snapshot = self.cluster_view()
+        try:
+            snapshot = self.cluster_view()
+        except RuntimeError:  # the status pool is shut down: the gateway is closing
+            return self._last_cluster or {"status": "CLUSTER_NOT_RUNNING", "replicas": [], "leader": None}
         if snapshot != self._last_cluster:
             self._last_cluster = snapshot
             self.events.publish("cluster", snapshot)
@@ -410,8 +424,10 @@ class Gateway:
                     return 200, {"status": "CLUSTER_NOT_RUNNING", "seat": seat.view()}
                 client = self._client_for(seat, nodes)
                 request_id = f"ui-{seat_id}-login-{uuid4()}"
+                started = time.monotonic()
                 response = self._retry(lambda: client.login(request_id, email, password))
                 status = self._outcome(response)
+                self.record_activity(seat, "login", request_id, status, started, kind="auth")
                 if status != "AUTHENTICATED":
                     return 200, {"status": status, "seat": seat.view()}
                 user_id = str(response["result"]["user_id"])
@@ -462,7 +478,7 @@ class Gateway:
     # -- signed-in operations ----------------------------------------------
 
     def _signed_in_call(self, seat_id: str, operation: str, args: dict, *,
-                        retry: bool = True) -> tuple[int, dict, Seat | None]:
+                        retry: bool = True, quiet: bool = False) -> tuple[int, dict, Seat | None]:
         """Send one operation for a signed-in seat; returns (http code, response, seat)."""
 
         seat = self.seats.get(seat_id)
@@ -478,7 +494,10 @@ class Gateway:
         request_id = f"ui-{seat_id}-{operation}-{uuid4()}"
         attempt = lambda: client.call(request_id, operation, args)  # noqa: E731
         # Polling reads are not retried: the next cycle is the retry.
+        started = time.monotonic()
         response = self._retry(attempt) if retry else attempt()
+        if not quiet:
+            self.record_activity(seat, operation, request_id, self._outcome(response), started)
         if not response.get("ok") and response.get("error") == "REAUTH_REQUIRED":
             self._expire_session(seat, user)
         return 200, response, seat
@@ -502,10 +521,10 @@ class Gateway:
             return {"user_id": user_id, "first_name": None, "last_name": None}
         return {key: profile[key] for key in ("user_id", "first_name", "last_name")}
 
-    def list_decks(self, seat_id: str) -> tuple[int, dict]:
+    def list_decks(self, seat_id: str, *, quiet: bool = False) -> tuple[int, dict]:
         """``list_accessible_decks`` grouped as owned/shared; publishes ``decks`` on change."""
 
-        code, response, seat = self._signed_in_call(seat_id, "list_accessible_decks", {})
+        code, response, seat = self._signed_in_call(seat_id, "list_accessible_decks", {}, quiet=quiet)
         status = self._outcome(response)
         if status != "OK":
             body = {"status": "UNKNOWN_SEAT" if seat is None else status}
@@ -565,6 +584,290 @@ class Gateway:
             return 400, {"status": "INVALID_REQUEST", "detail": _first_error(error)}
         self._publish_drafts(seat)
         return 200, {"status": "DRAFT_CREATED", "deck": {"deck_id": deck_id, "name": name.strip()}}
+
+    # -- activity feed (spec decision 35) -------------------------------------------
+
+    def record_activity(self, seat: Seat, operation: str, request_id: str | None, status: str,
+                        started: float, *, kind: str = "read", **extra: Any) -> None:
+        with self._activity_lock:
+            self._activity_ids += 1
+            entry = {
+                "id": self._activity_ids, "at": time.time(), "kind": kind, "operation": operation,
+                "request_id": request_id[-8:] if request_id else None, "status": status,
+                "replica": (self._last_cluster or {}).get("leader"),
+                "latency_ms": round((time.monotonic() - started) * 1000), **extra,
+            }
+            seat.activity.append(entry)
+        self.events.publish("activity", {"entries": [entry]}, seat_id=seat.seat_id)
+
+    # -- sharing (ADR-013, ADR-018 §3/§5) -------------------------------------------
+
+    def _profile(self, user_id: str) -> dict:
+        profile = self._profiles_by_id.get(user_id)
+        return profile if profile else {"user_id": user_id, "first_name": None, "last_name": None, "email": None}
+
+    def access_state(self, seat_id: str, deck_id: object) -> tuple[int, dict]:
+        """OWNER-only roster with catalog names; everyone else gets the cluster's bare denial."""
+        try:
+            deck_id = str(UUID(str(deck_id)))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        code, response, seat = self._signed_in_call(seat_id, "query_access_state", {"deck_id": deck_id})
+        status = self._outcome(response)
+        if status != "OK":
+            return code, {"status": "UNKNOWN_SEAT" if seat is None else status}
+        result = response["result"]
+        return 200, {"status": "OK", "deck_id": deck_id, "access_version": result["access_version"],
+                     "grants": [{**self._profile(str(grant["target_user_id"])),
+                                 "access_level": grant["access_level"]} for grant in result["grants"]]}
+
+    def resolve_user(self, seat_id: str, deck_id: object, email: object) -> tuple[int, dict]:
+        try:
+            deck_id = str(UUID(str(deck_id)))
+            if not isinstance(email, str) or not email.strip():
+                raise ValueError("email")
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        code, response, seat = self._signed_in_call(seat_id, "resolve_registered_user",
+                                                    {"deck_id": deck_id, "email": email})
+        status = self._outcome(response)
+        body: dict[str, Any] = {"status": status}
+        if status == "OK":
+            body["user"] = response["result"]["user"]
+        return code, body
+
+    def change_access(self, seat_id: str, deck_id: object, user_id: object, body: dict, *,
+                      revoke: bool) -> tuple[int, dict]:
+        """grant_access / revoke_access with the owner's rendered access_version."""
+        try:
+            args: dict[str, Any] = {"deck_id": str(UUID(str(deck_id))), "target_user_id": str(UUID(str(user_id))),
+                                    "expected_access_version": int(body["expected_access_version"])}
+            if not revoke:
+                if body.get("access_level") not in {"VIEW", "EDIT"}:
+                    raise ValueError("access_level")
+                args["access_level"] = body["access_level"]
+        except (KeyError, TypeError, ValueError):
+            return 400, {"status": "INVALID_REQUEST"}
+        code, response, seat = self._signed_in_call(seat_id, "revoke_access" if revoke else "grant_access", args)
+        status = self._outcome(response)
+        if seat is not None and response.get("ok"):
+            threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
+        return code, {"status": status, "result": (response.get("result") or {}).get("value")}
+
+    # -- permission loss, receipts and regrant review (ADR-015/016, spec decisions 19-20) -
+
+    def _open_journal(self, seat_id: str, deck_id: object) -> tuple[Seat | None, str | None, JournaledClient | None, tuple[int, dict] | None]:
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return None, None, None, (404, {"status": "UNKNOWN_SEAT"})
+        try:
+            deck_id = str(UUID(str(deck_id)))
+        except ValueError:
+            return seat, None, None, (400, {"status": "INVALID_REQUEST"})
+        if seat.user is None or seat.client is None:
+            return seat, None, None, (401, {"status": "NOT_SIGNED_IN"})
+        if not seat.online:
+            return seat, None, None, (409, {"status": "REVIEW_NEEDS_ONLINE"})
+        with seat.edit_lock:
+            journal = self._journal(seat, deck_id)
+        return seat, deck_id, journal, None
+
+    def _journal_reply(self, seat: Seat, deck_id: str, journal: JournaledClient, status: str,
+                       **extra: Any) -> tuple[int, dict]:
+        self._publish_journal(seat, deck_id, journal)
+        threading.Thread(target=self.refresh_watch, args=(seat.seat_id,), daemon=True).start()
+        return 200, {"status": status, **self._journal_view(deck_id, journal), **extra}
+
+    def check_receipt(self, seat_id: str, deck_id: object, request_id: str) -> tuple[int, dict]:
+        """Classify an uncertain intention from its receipt alone; never resends it."""
+        seat, deck_id, journal, error = self._open_journal(seat_id, deck_id)
+        if error:
+            return error
+        with seat.edit_lock:
+            try:
+                intention = journal.check_receipt(request_id)
+            except KeyError:
+                return 404, {"status": "NOT_FOUND"}
+        outcome = {"COMMITTED_SUCCESS": "COMMITTED", "COMMITTED_REJECTED": "NOT_COMMITTED"}.get(
+            (intention.result or {}).get("status"), "UNKNOWN")
+        return self._journal_reply(seat, deck_id, journal, "OK", receipt=outcome)
+
+    def review_intention(self, seat_id: str, deck_id: object, request_id: str) -> tuple[int, dict]:
+        """What a held or conflicted intention would change, next to the current committed value."""
+        seat, deck_id, journal, error = self._open_journal(seat_id, deck_id)
+        if error:
+            return error
+        with seat.edit_lock:
+            self._refresh_gate(journal)
+            try:
+                intention = journal.outbox.get(request_id)
+            except KeyError:
+                return 404, {"status": "NOT_FOUND"}
+        current = None
+        element_id = intention.arguments.get("element_id")
+        if element_id:
+            _, response, _ = self._signed_in_call(seat_id, "get_element", {"deck_id": deck_id, "element_id": element_id})
+            result = response.get("result") if response.get("ok") else None
+            if isinstance(result, dict) and result.get("status") == "OK":
+                current = {"version": result["element_version"], "configuration": result["element"]["configuration"]}
+            elif isinstance(result, dict):
+                current = {"status": result.get("status")}
+        return 200, {"status": "OK", "intention": _intention_summary(intention),
+                     "proposed": intention.arguments.get("patch") or intention.arguments.get("element"),
+                     "current": current}
+
+    @staticmethod
+    def _refresh_gate(journal: JournaledClient) -> None:
+        """Observe this account's current role so review decisions use fresh permission."""
+        journal.refresh_permission()
+
+    def resubmit_intention(self, seat_id: str, deck_id: object, request_id: str, body: dict) -> tuple[int, dict]:
+        """Send a reviewed intention again under a new request ID and fresh preconditions.
+
+        Conflicts use the journal's reconciliation API. Intentions held after access
+        loss are approved as replacements; element edits first take a fresh lock and
+        read the current version, so an old fencing token is never resent.
+        """
+        seat, deck_id, journal, error = self._open_journal(seat_id, deck_id)
+        if error:
+            return error
+        patch = body.get("patch")
+        with seat.edit_lock:
+            self._refresh_gate(journal)
+            try:
+                original = journal.outbox.get(request_id)
+            except KeyError:
+                return 404, {"status": "NOT_FOUND"}
+            if journal.outbox.gate["last_observed_access"] not in {"OWNER", "EDIT"}:
+                return 409, {"status": "ACCESS_DENIED"}
+            try:
+                if original.lifecycle is Lifecycle.NEEDS_MANUAL_RECONCILIATION:
+                    if original.operation == "update_element":
+                        journal.prepare_reconciliation(request_id)
+                        journal.submit_reconciled_update(request_id, patch or original.arguments["patch"])
+                    else:
+                        journal.submit_reconciled_settings(request_id, patch or original.arguments["patch"])
+                elif original.lifecycle is Lifecycle.PENDING_SYNC or (
+                        original.lifecycle is Lifecycle.REJECTED_FINAL
+                        and (original.result or {}).get("status") == "ACCESS_DENIED"):
+                    arguments = self._fresh_preconditions(seat, deck_id, original, patch)
+                    if arguments is None:
+                        return 409, {"status": "LOCKED"}
+                    journal.approve_reconciled_intention(request_id, original.operation, arguments)
+                    if original.lifecycle is Lifecycle.REJECTED_FINAL:
+                        self._mark_reviewed(journal, request_id)
+                else:
+                    return 409, {"status": "NOT_REVIEWABLE"}
+            except LocalIntentionRejected as rejected:
+                return 409, {"status": "LOCAL_REJECTED", "detail": str(rejected)}
+            journal.synchronize()
+        for intention in journal.outbox.intentions():
+            self._track_locks(seat, deck_id, intention)
+        return self._journal_reply(seat, deck_id, journal, "RESUBMITTED")
+
+    def _fresh_preconditions(self, seat: Seat, deck_id: str, original: Intention, patch: object) -> dict | None:
+        arguments = {key: value for key, value in original.arguments.items() if key != "session_id"}
+        if isinstance(patch, dict) and patch and original.operation == "update_element":
+            arguments["patch"] = patch
+        operation = original.operation
+        if operation in {"update_element", "delete_element", "release_lock"}:
+            # Lock maintenance, not a data edit: take a fresh lock, then read the current version.
+            _, response, _ = self._signed_in_call(seat.seat_id, "acquire_lock", {
+                "deck_id": deck_id, "element_id": arguments["element_id"], "session_id": seat.session_id})
+            result = response.get("result") if response.get("ok") else None
+            if not isinstance(result, dict) or result.get("status") not in {"LOCK_ACQUIRED", "ALREADY_HELD"}:
+                return None
+            arguments["fencing_token"] = result["value"]["fencing_token"]
+            with seat.lock:
+                seat.held_locks[(deck_id, arguments["element_id"])] = arguments["fencing_token"]
+            if operation != "release_lock":
+                _, read, _ = self._signed_in_call(seat.seat_id, "get_element", {
+                    "deck_id": deck_id, "element_id": arguments["element_id"]})
+                element = read.get("result") if read.get("ok") else None
+                if isinstance(element, dict) and element.get("status") == "OK":
+                    arguments["expected_version"] = element["element_version"]
+        elif operation in {"create_slide", "delete_slide", "reorder_slides", "update_deck_settings",
+                           "update_slide_settings"}:
+            _, response, _ = self._signed_in_call(seat.seat_id, "get_deck_preview", {"deck_id": deck_id})
+            preview = response.get("result") if response.get("ok") else None
+            if isinstance(preview, dict) and preview.get("status") == "OK":
+                if "expected_deck_version" in arguments:
+                    arguments["expected_deck_version"] = preview["deck_version"]
+                if "expected_deck_settings_version" in arguments:
+                    arguments["expected_deck_settings_version"] = preview.get("deck_settings_version", 0)
+        return arguments
+
+    def discard_intention(self, seat_id: str, deck_id: object, request_id: str) -> tuple[int, dict]:
+        seat, deck_id, journal, error = self._open_journal(seat_id, deck_id)
+        if error:
+            return error
+        with seat.edit_lock:
+            try:
+                original = journal.outbox.get(request_id)
+                if original.lifecycle is Lifecycle.REJECTED_FINAL and (
+                        original.result or {}).get("status") == "ACCESS_DENIED":
+                    # A denial is terminal history; dismissing it only hides it from review.
+                    self._mark_reviewed(journal, request_id)
+                else:
+                    journal.discard(request_id)
+            except KeyError:
+                return 404, {"status": "NOT_FOUND"}
+            except LocalIntentionRejected as rejected:
+                return 409, {"status": "LOCAL_REJECTED", "detail": str(rejected)}
+        return self._journal_reply(seat, deck_id, journal, "DISCARDED")
+
+    def resume_journal(self, seat_id: str, deck_id: object) -> tuple[int, dict]:
+        """Reopen the gate once every held edit was resubmitted or discarded; never automatic."""
+        seat, deck_id, journal, error = self._open_journal(seat_id, deck_id)
+        if error:
+            return error
+        with seat.edit_lock:
+            self._refresh_gate(journal)
+            try:
+                journal.resume_after_reconciliation()
+            except LocalIntentionRejected as rejected:
+                return 409, {"status": "REVIEW_INCOMPLETE", "detail": str(rejected)}
+            journal.synchronize()
+        return self._journal_reply(seat, deck_id, journal, "RESUMED")
+
+    # -- chaos controls (spec decision 22, --chaos only) ---------------------------------
+
+    def chaos(self, body: dict) -> tuple[int, dict]:
+        """Run one chaos.py fault against the local cluster. Refused unless started with --chaos."""
+        if not self.chaos_enabled:
+            return 403, {"status": "CHAOS_DISABLED"}
+        action = body.get("action")
+        nodes = self.cluster.nodes() or {}
+        if action not in CHAOS_ACTIONS:
+            return 400, {"status": "INVALID_REQUEST"}
+        if action in {"kill", "start", "pause"}:
+            target = body.get("target")
+            if target != "leader" and target not in nodes:
+                return 400, {"status": "INVALID_REQUEST"}
+            argv = [action, target]
+        elif action == "partition":
+            minority = body.get("minority")
+            if minority not in nodes:
+                return 400, {"status": "INVALID_REQUEST"}
+            argv = ["partition", minority, "/", *sorted(slot for slot in nodes if slot != minority)]
+        else:
+            argv = ["heal"]
+        # Output goes to a log file, not pipes: `start` launches a long-lived replica that
+        # would inherit the pipes and keep this call waiting for them to close.
+        log_path = self.run_dir / "ui_chaos.log"
+        with open(log_path, "a", encoding="utf-8") as log:
+            log.write(f"$ chaos.py {' '.join(argv)}\n")
+            log.flush()
+            # A restarted replica inherits this environment; node.py honours PORT/NODE_ID, so
+            # drop per-process settings (the gateway's own PORT would hijack the replica's port).
+            env = {key: value for key, value in os.environ.items()
+                   if key not in {"PORT", "NODE_ID", "NODES", "RUN_DIR"}}
+            completed = subprocess.run([sys.executable, str(ROOT / "chaos.py"), *argv], cwd=ROOT, env=env,
+                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                       timeout=30)
+        self.events.publish("chaos", {"action": " ".join(argv), "ok": completed.returncode == 0})
+        threading.Thread(target=self.refresh_cluster, daemon=True).start()
+        return 200, {"status": "OK" if completed.returncode == 0 else "CHAOS_FAILED", "command": " ".join(argv)}
 
     # -- private local drafts (ADR-012) ------------------------------------------
 
@@ -803,6 +1106,11 @@ class Gateway:
                 # Load this account's journal for the deck so its history and queue show at once.
                 with seat.edit_lock:
                     journal = self._journal(seat, deck)
+                    if seat.online and journal.outbox.gate["suspended"]:
+                        try:
+                            journal.refresh_permission()  # a regrant shows as reviewable at once
+                        except Exception:
+                            pass
                 self._publish_journal(seat, deck, journal)
             threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
         return 200, {"status": "OK", "watch": watch}
@@ -827,6 +1135,7 @@ class Gateway:
             if previous is not None and {k: v for k, v in previous.items() if k != "applied_index"} == comparable:
                 return
             seat.snapshots[event_type] = data
+            seat.emitted += 1
         self.events.publish(event_type, data, seat_id=seat.seat_id)
 
     def _deck_event(self, deck_id: str, preview: dict) -> dict:
@@ -931,10 +1240,31 @@ class Gateway:
             return
         deck_id = watch["deck_id"]
 
+        reads: list[str] = []
+        started = time.monotonic()
+        emitted_before = seat.emitted
+
         def read(operation: str, args: dict) -> dict | None:
-            _, response, _ = self._signed_in_call(seat_id, operation, {"deck_id": deck_id, **args}, retry=False)
+            if not seat.online:
+                return None  # went offline mid-cycle: stop reading at once
+            _, response, _ = self._signed_in_call(seat_id, operation, {"deck_id": deck_id, **args},
+                                                  retry=False, quiet=True)
+            reads.append(self._outcome(response))
             return response["result"] if response.get("ok") and isinstance(response.get("result"), dict) else None
 
+        try:
+            self._refresh_from_leader(seat, watch, previous_deck, deck_id, read)
+        finally:
+            # One line per poll that changed something or failed; quiet polls stay out of the feed.
+            changed = seat.emitted != emitted_before
+            worst = next((status for status in reads if status != "OK"), "OK")
+            if reads and (changed or worst != "OK"):
+                self.record_activity(seat, "sync", None, worst, started, kind="sync", reads=len(reads),
+                                     changed=changed)
+
+    def _refresh_from_leader(self, seat: Seat, watch: dict, previous_deck: dict | None, deck_id: str,
+                             read: Callable[[str, dict], dict | None]) -> None:
+        seat_id = seat.seat_id
         preview = read("get_deck_preview", {})
         if preview is None:
             return  # transient: keep showing the last committed state
@@ -944,8 +1274,13 @@ class Gateway:
                 if seat.watch != watch:
                     return
                 seat.clear_watch()
-            self.events.publish("denied", {"deck_id": deck_id, "status": preview.get("status")},
-                                seat_id=seat_id)
+            journal = seat.journals.get(deck_id)
+            preserved = None
+            if journal is not None:
+                with seat.edit_lock:
+                    preserved = self._journal_view(deck_id, journal)
+            self.events.publish("denied", {"deck_id": deck_id, "status": preview.get("status"),
+                                           "journal": preserved}, seat_id=seat_id)
             threading.Thread(target=self.list_decks, args=(seat_id,), daemon=True).start()
             return
         deck = self._deck_event(deck_id, preview)
@@ -1017,7 +1352,7 @@ class Gateway:
         directory = seat.directory / "journals" / user["user_id"]
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         replica = (self._last_cluster or {}).get("leader") or sorted(seat.client_nodes or {"n1": ""})[0]
-        transport = _JournalTransport(self, client)
+        transport = _JournalTransport(self, client, seat)
         journal = JournaledClient(
             client.client_id, directory / f"{deck_id}.jsonl", seat.session_id,
             request_sender=transport.send, local_replica=replica, leader_replica=replica,
@@ -1045,6 +1380,21 @@ class Gateway:
                 "metadata": None, "slides": slides, "elements": {}, "locks": {},
             })
 
+    @staticmethod
+    def _reviewed_file(journal: JournaledClient) -> Path:
+        return journal.outbox.journal_path.with_suffix(".reviewed.json")
+
+    def _reviewed(self, journal: JournaledClient) -> set[str]:
+        """Denied intentions the user already resubmitted or dismissed (kept as history)."""
+        try:
+            return set(json.loads(self._reviewed_file(journal).read_text()))
+        except (OSError, ValueError):
+            return set()
+
+    def _mark_reviewed(self, journal: JournaledClient, request_id: str) -> None:
+        reviewed = self._reviewed(journal) | {request_id}
+        self._reviewed_file(journal).write_text(json.dumps(sorted(reviewed)))
+
     def _journal_view(self, deck_id: str, journal: JournaledClient) -> dict:
         intentions = journal.outbox.intentions()[-JOURNAL_EVENT_LIMIT:]
         return {
@@ -1054,6 +1404,9 @@ class Gateway:
             "intentions": [_intention_summary(intention) for intention in intentions],
             # The outbox's own local-only view of what is not yet committed.
             "speculative": journal.outbox.speculative_projection,
+            "receipt_required": journal.outbox.receipt_required(),
+            "denied": [intention.request_id for intention in journal.outbox.denied_recovery_view()
+                       if intention.request_id not in self._reviewed(journal)],
         }
 
     def _publish_journal(self, seat: Seat, deck_id: str, journal: JournaledClient) -> None:
@@ -1188,7 +1541,7 @@ class Gateway:
         for (deck_id, element_id), token in held.items():
             _, response, _ = self._signed_in_call(seat_id, "renew_lock", {
                 "deck_id": deck_id, "element_id": element_id, "session_id": session_id,
-                "fencing_token": token}, retry=False)
+                "fencing_token": token}, retry=False, quiet=True)
             if not response.get("ok"):
                 continue  # transient: try again next interval; expiry is the server's call
             if response["result"].get("status") != "RENEWED":
@@ -1302,8 +1655,8 @@ class _JournalTransport:
     failure only after the deadline and keeps the intention queued.
     """
 
-    def __init__(self, gateway: Gateway, client: AuthenticatedClient) -> None:
-        self._gateway, self._client = gateway, client
+    def __init__(self, gateway: Gateway, client: AuthenticatedClient, seat: Seat | None = None) -> None:
+        self._gateway, self._client, self._seat = gateway, client, seat
 
     @property
     def client_id(self) -> str:
@@ -1317,7 +1670,12 @@ class _JournalTransport:
         self._client.register_deck_gate(user_id, deck_id, gate)
 
     def send(self, operation: str, arguments: dict, request_id: str, node: str) -> dict:
-        return self._gateway._retry(lambda: self._client.call(request_id, operation, arguments))
+        started = time.monotonic()
+        response = self._gateway._retry(lambda: self._client.call(request_id, operation, arguments))
+        if self._seat is not None and not request_id.startswith("local-read-"):
+            self._gateway.record_activity(self._seat, operation, request_id, self._gateway._outcome(response),
+                                          started, kind="edit")
+        return response
 
 
 def _intention_summary(intention: Intention) -> dict:
@@ -1374,6 +1732,22 @@ def _mutation_route(method: str, rest: list[str]) -> Route | None:
             return lambda g, seat, b: g.set_watch(seat, b.get("deck_id"), b.get("slide_id"))
         case ("POST", ["decks"]):
             return lambda g, seat, b: g.create_deck(seat, b.get("name"))
+        case ("POST", ["decks", deck, "access", "resolve"]):
+            return lambda g, seat, b: g.resolve_user(seat, deck, b.get("email"))
+        case ("PUT", ["decks", deck, "access", user]):
+            return lambda g, seat, b: g.change_access(seat, deck, user, b, revoke=False)
+        case ("DELETE", ["decks", deck, "access", user]):
+            return lambda g, seat, b: g.change_access(seat, deck, user, b, revoke=True)
+        case ("POST", ["decks", deck, "journal", "resume"]):
+            return lambda g, seat, b: g.resume_journal(seat, deck)
+        case ("POST", ["decks", deck, "journal", request_id, "receipt"]):
+            return lambda g, seat, b: g.check_receipt(seat, deck, request_id)
+        case ("POST", ["decks", deck, "journal", request_id, "review"]):
+            return lambda g, seat, b: g.review_intention(seat, deck, request_id)
+        case ("POST", ["decks", deck, "journal", request_id, "resubmit"]):
+            return lambda g, seat, b: g.resubmit_intention(seat, deck, request_id, b)
+        case ("POST", ["decks", deck, "journal", request_id, "discard"]):
+            return lambda g, seat, b: g.discard_intention(seat, deck, request_id)
         case ("POST", ["decks", deck, "publish"]):
             return lambda g, seat, b: g.publish_draft(seat, deck)
         case ("PATCH", ["decks", deck, "settings"]):
@@ -1458,6 +1832,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                         return self._events(seat)
                     if parts[3:] == ["decks"]:
                         return self._json(*gateway.list_decks(seat.seat_id))
+                    if len(parts) == 6 and parts[3] == "decks" and parts[5] == "access":
+                        return self._json(*gateway.access_state(seat.seat_id, parts[4]))
                     if len(parts) == 6 and parts[3] == "decks" and parts[5] == "journal":
                         return self._json(*gateway.journal_state(seat.seat_id, parts[4]))
                 return self._json(404, {"status": "NOT_FOUND"})
@@ -1482,6 +1858,11 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
             """Every state-changing request: JSON body required (ADR-020 §2.8)."""
             parts = self._route()
             try:
+                if method == "POST" and parts == ["api", "cluster", "chaos"]:
+                    body = self._read_json()
+                    if body is None:
+                        return self._json(415, {"status": "UNSUPPORTED_MEDIA_TYPE"})
+                    return self._json(*gateway.chaos(body))
                 if len(parts) < 4 or parts[:2] != ["api", "seats"]:
                     return self._json(404, {"status": "NOT_FOUND"})
                 route = _mutation_route(method, parts[3:])
@@ -1513,6 +1894,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                     self._send_event({"type": "decks", "data": public(seat.decks)})
                 if seat.drafts is not None:
                     self._send_event({"type": "drafts", "data": public(seat.drafts)})
+                if seat.activity:
+                    self._send_event({"type": "activity", "data": public({"entries": list(seat.activity)})})
                 for event_type in WATCH_EVENTS:
                     snapshot = seat.snapshots.get(event_type)
                     if snapshot is not None:

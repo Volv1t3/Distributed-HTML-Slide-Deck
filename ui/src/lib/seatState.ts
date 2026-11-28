@@ -7,6 +7,8 @@ import type {
 export interface RemovedDeck {
   deck_id: string;
   name: string;
+  /** Unsent or denied edits this seat kept when access was lost. */
+  preserved?: number;
 }
 
 /** Everything one seat pane renders, built only from gateway events and responses. */
@@ -143,7 +145,12 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
     }
     case "denied": {
       if (event.data.deck_id !== state.openDeckId) return state;
-      return removeOpenDeck(state);
+      const removed = removeOpenDeck(state);
+      const kept = event.data.journal;
+      const preserved = kept
+        ? kept.intentions.filter((i) => i.lifecycle === "PENDING_SYNC").length + (kept.denied?.length ?? 0)
+        : 0;
+      return removed.removed ? { ...removed, removed: { ...removed.removed, preserved } } : removed;
     }
     default:
       return state;

@@ -229,6 +229,21 @@ class AccessibleDeckAppTests(ProtectedReadHarness, unittest.TestCase):
 
 
 @pytest.mark.integration
+def test_stage_g_ui_gateway_live_scenario_passes_on_a_clean_cluster():
+    """#73 acceptance: sharing, locks, offline, revocation, review and failover through the gateway."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent
+    completed = subprocess.run([sys.executable, str(root / "scenarios" / "run_stage_f.py"),
+                                "--scenario", "stage_g_ui_gateway"], cwd=root,
+                               capture_output=True, text=True, timeout=600)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "[stage_g_ui_gateway] PASSED" in completed.stdout
+
+
+@pytest.mark.integration
 def test_stage_g_deck_listing_live_scenario_passes_on_a_clean_cluster():
     """Grant, leader failover and revocation drive Santiago's listing on three replicas."""
     import subprocess

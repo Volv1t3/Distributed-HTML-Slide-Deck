@@ -32,6 +32,7 @@ export const api = {
   watch: (seat: SeatId, deckId: string | null, slideId: string | null = null) =>
     send("POST", `/api/seats/${seat}/watch`, { deck_id: deckId, slide_id: slideId }),
   journal: (seat: SeatId, deck: string) => send("GET", `/api/seats/${seat}/decks/${deck}/journal`),
+  chaos: (body: { action: string; target?: string; minority?: string }) => send("POST", "/api/cluster/chaos", body),
   cluster: () => send("GET", "/api/cluster") as Promise<GatewayResult & Partial<ClusterView>>,
 };
 
@@ -62,5 +63,30 @@ export function editApi(seat: SeatId, deck: string) {
       edit("PATCH", `/slides/${slide}/settings`, { patch, expected_slide_settings_version: expectedVersion }),
     deckSettings: (patch: object, expectedVersion: number) =>
       edit("PATCH", "/settings", { patch, expected_deck_settings_version: expectedVersion }),
+  };
+}
+
+/** Owner sharing endpoints (ADR-013, ADR-018). */
+export function accessApi(seat: SeatId, deck: string) {
+  const base = `/api/seats/${seat}/decks/${deck}/access`;
+  return {
+    roster: () => send("GET", base),
+    resolve: (email: string) => send("POST", `${base}/resolve`, { email }),
+    grant: (userId: string, level: "VIEW" | "EDIT", expectedVersion: number) =>
+      send("PUT", `${base}/${userId}`, { access_level: level, expected_access_version: expectedVersion }),
+    revoke: (userId: string, expectedVersion: number) =>
+      send("DELETE", `${base}/${userId}`, { expected_access_version: expectedVersion }),
+  };
+}
+
+/** Review of intentions held after access loss or conflict (ADR-016). */
+export function reviewApi(seat: SeatId, deck: string) {
+  const base = `/api/seats/${seat}/decks/${deck}/journal`;
+  return {
+    receipt: (requestId: string) => send("POST", `${base}/${requestId}/receipt`, {}),
+    review: (requestId: string) => send("POST", `${base}/${requestId}/review`, {}),
+    resubmit: (requestId: string, patch?: object) => send("POST", `${base}/${requestId}/resubmit`, patch ? { patch } : {}),
+    discard: (requestId: string) => send("POST", `${base}/${requestId}/discard`, {}),
+    resume: () => send("POST", `${base}/resume`, {}),
   };
 }
