@@ -168,6 +168,32 @@ export interface DeniedEvent {
   status: string;
 }
 
+export type Lifecycle =
+  | "PENDING_SYNC" | "IN_FLIGHT" | "COMMITTED" | "REJECTED_FINAL" | "SUPERSEDED" | "NEEDS_MANUAL_RECONCILIATION";
+
+export interface IntentionSummary {
+  request_id: string;
+  operation: string;
+  lifecycle: Lifecycle;
+  status: string | null;
+  reason: string | null;
+  element_id: string | null;
+  slide_id: string | null;
+}
+
+export interface JournalView {
+  deck_id: string;
+  gate: { suspended: boolean; requires_explicit_reconciliation: boolean; last_observed_access: string };
+  intentions: IntentionSummary[];
+}
+
+/** The gateway's answer to an edit: the journaled intention and, once sent, the cluster's result. */
+export interface EditResult extends GatewayResult {
+  intention?: IntentionSummary;
+  result?: { status: string; value?: Record<string, unknown> & { holder?: { first_name: string } | null } };
+  detail?: string;
+}
+
 export type GatewayEvent =
   | { type: "seat"; data: SeatView }
   | { type: "cluster"; data: ClusterView }
@@ -176,7 +202,8 @@ export type GatewayEvent =
   | { type: "slide"; data: SlideEvent }
   | { type: "locks"; data: LocksEvent }
   | { type: "access"; data: AccessEvent }
-  | { type: "denied"; data: DeniedEvent };
+  | { type: "denied"; data: DeniedEvent }
+  | { type: "journal"; data: JournalView };
 
 /** Any gateway JSON response: a status plus operation-specific fields. */
 export interface GatewayResult {

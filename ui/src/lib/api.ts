@@ -1,6 +1,8 @@
-import type { ClusterView, DeckList, GatewayResult, SeatId } from "./types";
+import type { ClusterView, DeckList, EditResult, GatewayResult, SeatId } from "./types";
 
-async function send(method: "GET" | "POST", path: string, body?: object): Promise<GatewayResult> {
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+async function send(method: Method, path: string, body?: object): Promise<GatewayResult> {
   try {
     const response = await fetch(path, {
       method,
@@ -27,9 +29,36 @@ export const api = {
   createDeck: (seat: SeatId, name: string) => send("POST", `/api/seats/${seat}/decks`, { name }),
   watch: (seat: SeatId, deckId: string | null, slideId: string | null = null) =>
     send("POST", `/api/seats/${seat}/watch`, { deck_id: deckId, slide_id: slideId }),
+  journal: (seat: SeatId, deck: string) => send("GET", `/api/seats/${seat}/decks/${deck}/journal`),
   cluster: () => send("GET", "/api/cluster") as Promise<GatewayResult & Partial<ClusterView>>,
 };
 
 export function eventsUrl(seat: SeatId): string {
   return `/api/seats/${seat}/events`;
+}
+
+/** Editing endpoints. Each journals one intention in the gateway and tries to send it. */
+export function editApi(seat: SeatId, deck: string) {
+  const base = `/api/seats/${seat}/decks/${deck}`;
+  const edit = (method: Method, path: string, body: object) => send(method, base + path, body) as Promise<EditResult>;
+  return {
+    createElement: (slide: string, element: object) => edit("POST", `/slides/${slide}/elements`, element),
+    acquire: (element: string) => edit("POST", `/elements/${element}/lock`, {}),
+    release: (element: string, fencingToken: number) =>
+      edit("DELETE", `/elements/${element}/lock`, { fencing_token: fencingToken }),
+    update: (element: string, patch: object, fencingToken: number, expectedVersion: number) =>
+      edit("PATCH", `/elements/${element}`, { patch, fencing_token: fencingToken, expected_version: expectedVersion }),
+    remove: (element: string, fencingToken: number, expectedVersion: number) =>
+      edit("DELETE", `/elements/${element}`, { fencing_token: fencingToken, expected_version: expectedVersion }),
+    addSlide: (expectedDeckVersion: number, afterSlide: string | null) =>
+      edit("POST", "/slides", { expected_deck_version: expectedDeckVersion, insert_after_slide_id: afterSlide }),
+    deleteSlide: (slide: string, expectedDeckVersion: number) =>
+      edit("DELETE", `/slides/${slide}`, { expected_deck_version: expectedDeckVersion }),
+    reorder: (slideIds: string[], expectedDeckVersion: number) =>
+      edit("PUT", "/slide-order", { slide_ids: slideIds, expected_deck_version: expectedDeckVersion }),
+    slideSettings: (slide: string, patch: object, expectedVersion: number) =>
+      edit("PATCH", `/slides/${slide}/settings`, { patch, expected_slide_settings_version: expectedVersion }),
+    deckSettings: (patch: object, expectedVersion: number) =>
+      edit("PATCH", "/settings", { patch, expected_deck_settings_version: expectedVersion }),
+  };
 }

@@ -252,6 +252,10 @@ class ClientIntentionOutbox:
     def get(self, request_id: str) -> Intention:
         return deepcopy(self._intentions[request_id])
 
+    def intentions(self) -> list[Intention]:
+        """Every journaled intention in enqueue order, as read-only copies."""
+        return [deepcopy(intention) for intention in self._intentions.values()]
+
     @property
     def gate(self) -> dict[str, Any]:
         return {"user_id": self.user_id, "deck_id": self.deck_id,

@@ -1,19 +1,29 @@
-import { api, eventsUrl } from "./api";
+import { api, editApi, eventsUrl } from "./api";
+import { describeEdit } from "./messages";
 import {
-  applySeatEvent, initialSeatState, openDeckState, selectSlideState, type SeatState,
+  applySeatEvent, currentSlideId, initialSeatState, openDeckState, selectedElement, selectElementState,
+  selectSlideState, type SeatState,
 } from "./seatState";
-import type { ClusterView, GatewayEvent, SeatId, SeatView } from "./types";
+import type { ClusterView, EditResult, GatewayEvent, SeatId, SeatView } from "./types";
+
+const SUCCESS = new Set([
+  "CREATED_AND_LOCKED", "LOCK_ACQUIRED", "ALREADY_HELD", "RELEASED", "SAVED", "DELETED", "CREATED",
+  "REORDERED", "DECK_SETTINGS_UPDATED", "SLIDE_SETTINGS_UPDATED",
+]);
 
 /** Latest cluster snapshot from whichever seat stream delivered it last. */
 export const clusterStore = $state<{ view: ClusterView | null }>({ view: null });
 
-const EVENT_TYPES = ["seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied"] as const;
+const EVENT_TYPES = ["seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied", "journal"] as const;
 
 /** One browser seat: its SSE stream and the state rendered from it. */
 export class SeatSession {
   readonly id: SeatId;
   state = $state<SeatState>(initialSeatState("a"));
   connected = $state(false);
+  /** Outcome of this seat's last edit, in plain words. */
+  editMessage = $state<{ text: string; ok: boolean } | null>(null);
+  busy = $state(false);
   #source: EventSource | null = null;
 
   constructor(id: SeatId) {
@@ -63,7 +73,117 @@ export class SeatSession {
 
   selectSlide(slideId: string): void {
     if (!this.state.openDeckId) return;
+    void this.deselect();
     this.state = selectSlideState(this.state, slideId);
     void api.watch(this.id, this.state.openDeckId, slideId);
+  }
+
+  // ---- editing: every call journals one intention in the gateway -------------
+
+  #edits() {
+    return this.state.openDeckId ? editApi(this.id, this.state.openDeckId) : null;
+  }
+
+  async #run(action: Promise<EditResult>, quietSuccess = false): Promise<EditResult> {
+    this.busy = true;
+    const result = await action;
+    this.busy = false;
+    const ok = SUCCESS.has(result.status);
+    this.editMessage = ok && quietSuccess ? null : { text: ok ? "Saved." : describeEdit(result), ok };
+    return result;
+  }
+
+  #myToken(elementId: string): number | null {
+    const lock = this.state.locks?.locks[elementId];
+    return lock?.mine ? lock.fencing_token : null;
+  }
+
+  /** Take the element's lock; editing starts only once the cluster grants it. */
+  async select(elementId: string): Promise<void> {
+    const edits = this.#edits();
+    if (!edits || this.state.selectedElementId === elementId) return;
+    await this.deselect();
+    const result = await this.#run(edits.acquire(elementId), true);
+    if (result.status === "LOCK_ACQUIRED" || result.status === "ALREADY_HELD") {
+      this.state = selectElementState(this.state, elementId);
+    }
+  }
+
+  async deselect(): Promise<void> {
+    const edits = this.#edits();
+    const id = this.state.selectedElementId;
+    if (!edits || id === null) return;
+    this.state = selectElementState(this.state, null);
+    const token = this.#myToken(id);
+    if (token !== null) await this.#run(edits.release(id, token), true);
+  }
+
+  async createElement(element: object): Promise<void> {
+    const edits = this.#edits();
+    const slideId = currentSlideId(this.state);
+    if (!edits || !slideId) return;
+    await this.deselect();
+    const result = await this.#run(edits.createElement(slideId, element), true);
+    const elementId = result.intention?.element_id;
+    // The creator already holds the new element's lock.
+    if (result.status === "CREATED_AND_LOCKED" && elementId) this.state = selectElementState(this.state, elementId);
+  }
+
+  async updateSelected(patch: object): Promise<void> {
+    const edits = this.#edits();
+    const element = selectedElement(this.state);
+    if (!edits || !element || Object.keys(patch).length === 0) return;
+    const token = this.#myToken(element.element_id);
+    if (token === null) {
+      this.editMessage = { text: describeEdit({ status: "STALE_TOKEN" }), ok: false };
+      return;
+    }
+    await this.#run(edits.update(element.element_id, patch, token, element.version));
+  }
+
+  async deleteSelected(): Promise<void> {
+    const edits = this.#edits();
+    const element = selectedElement(this.state);
+    const token = element ? this.#myToken(element.element_id) : null;
+    if (!edits || !element || token === null) return;
+    const result = await this.#run(edits.remove(element.element_id, token, element.version));
+    if (result.status === "DELETED") this.state = selectElementState(this.state, null);
+  }
+
+  async addSlide(): Promise<void> {
+    const edits = this.#edits();
+    const deck = this.state.deck;
+    if (!edits || !deck) return;
+    await this.#run(edits.addSlide(deck.deck_version, currentSlideId(this.state)));
+  }
+
+  async deleteSlide(slideId: string): Promise<void> {
+    const edits = this.#edits();
+    const deck = this.state.deck;
+    if (!edits || !deck) return;
+    await this.deselect();
+    await this.#run(edits.deleteSlide(slideId, deck.deck_version));
+  }
+
+  async reorderSlides(slideIds: string[]): Promise<void> {
+    const edits = this.#edits();
+    const deck = this.state.deck;
+    if (!edits || !deck) return;
+    await this.#run(edits.reorder(slideIds, deck.deck_version));
+  }
+
+  async saveSlideBackground(background: string): Promise<void> {
+    const edits = this.#edits();
+    const slide = this.state.slide?.slide;
+    if (!edits || !slide) return;
+    const version = (slide.metadata as { slide_settings_version?: number }).slide_settings_version ?? 0;
+    await this.#run(edits.slideSettings(slide.metadata.slide_id, { background }, version));
+  }
+
+  async saveDeckSettings(patch: object): Promise<void> {
+    const edits = this.#edits();
+    const deck = this.state.deck;
+    if (!edits || !deck || Object.keys(patch).length === 0) return;
+    await this.#run(edits.deckSettings(patch, deck.deck_settings_version));
   }
 }

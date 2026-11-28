@@ -41,7 +41,15 @@ class FakeClient:
         self.logouts: list[str] = []
         self.calls: list[tuple[str, str, dict]] = []
         self.user_id: str | None = None
+        self.client_id = str(uuid4())
         FakeClient.instances.append(self)
+
+    @property
+    def current_user_id(self):
+        return self.user_id
+
+    def register_deck_gate(self, user_id, deck_id, gate):
+        pass
 
     def call(self, request_id, op, args, **kwargs):
         # Real responses are freshly decoded JSON; never hand out fake state by reference.
@@ -81,7 +89,8 @@ class FakeClient:
             if op == "get_deck_preview":
                 return {"ok": True, "result": {
                     "status": "OK", "applied_index": applied, "deck_id": args["deck_id"], "schema_version": 3,
-                    "deck_version": 1, "deck_settings_version": 0,
+                    "deck_version": deck.get("deck_version", 1),
+                    "deck_settings_version": deck.get("deck_settings_version", 0),
                     "metadata": {"deck_id": args["deck_id"], "name": deck["name"], "owner_session_id": "s",
                                  "owner_user_id": deck["owner_user_id"], "width_px": deck["width_px"],
                                  "height_px": deck["height_px"]},
@@ -96,7 +105,108 @@ class FakeClient:
             return {"ok": True, "result": {"status": "OK", "applied_index": applied, "deck_id": args["deck_id"],
                                            "element_id": args["element_id"], "element_version": 1,
                                            "lock": deck["locks"].get(args["element_id"])}}
-        return {"ok": True, "result": {"status": "OK"}}
+        return self._mutation(op, args)
+
+    def _role(self, deck):
+        if deck is None:
+            return None
+        return "OWNER" if deck["owner_user_id"] == self.user_id else deck["grants"].get(self.user_id)
+
+    def _mutation(self, op, args):
+        """A small model of the cluster's editing rules (locks, fencing, versions, roles)."""
+        def ok(status, value=None):
+            return {"ok": True, "result": {"status": status, "value": value or {}, "version": None, "details": {}}}
+        deck = FakeClient.decks.get(args.get("deck_id"))
+        role = self._role(deck)
+        if op == "query_grants":
+            FakeClient.applied += 1
+            if role is None:
+                return {"ok": True, "result": {"status": "OK", "effective_access": "NONE"}}
+            return {"ok": True, "result": {"status": "OK", "effective_access": role, "deck_id": args["deck_id"],
+                                           "access_version": len(deck["grants"]) + deck.get("bumps", 0),
+                                           "applied_index": FakeClient.applied}}
+        if role not in {"OWNER", "EDIT"}:
+            return ok("ACCESS_DENIED")
+        locks, fencing = deck["locks"], deck.setdefault("fencing", {})
+        session = args.get("session_id")
+
+        def find(element_id):
+            for slide in deck["slides"]:
+                for element in slide["elements"]:
+                    if element["element_id"] == element_id:
+                        return slide, element
+            return None, None
+
+        if op == "create_element":
+            slide = next(sl for sl in deck["slides"] if sl["metadata"]["slide_id"] == args["slide_id"])
+            element = {**args["element"], "version": 1, "creation_sequence": len(slide["elements"]) + 1}
+            slide["elements"].append(element)
+            token = fencing[element["element_id"]] = fencing.get(element["element_id"], 0) + 1
+            locks[element["element_id"]] = {"session_id": session, "fencing_token": token, "lease_epoch": 0}
+            return ok("CREATED_AND_LOCKED", {"element_id": element["element_id"], "fencing_token": token,
+                                             "element_version": 1, "lease_epoch": 0})
+        if op in {"acquire_lock", "release_lock", "update_element", "delete_element", "renew_lock"}:
+            slide, element = find(args["element_id"])
+            if element is None:
+                return ok("NOT_FOUND")
+            lock = locks.get(element["element_id"])
+            if op == "acquire_lock":
+                if lock and lock["session_id"] != session:
+                    return ok("LOCKED", {"owner_session": lock["session_id"], "fencing_token": lock["fencing_token"]})
+                if lock:
+                    return ok("ALREADY_HELD", {"fencing_token": lock["fencing_token"], "lease_epoch": 0})
+                token = fencing[element["element_id"]] = fencing.get(element["element_id"], 0) + 1
+                locks[element["element_id"]] = {"session_id": session, "fencing_token": token, "lease_epoch": 0}
+                return ok("LOCK_ACQUIRED", {"fencing_token": token, "element_version": element["version"],
+                                            "lease_epoch": 0})
+            if lock is None or lock["fencing_token"] != args["fencing_token"]:
+                return ok("STALE_TOKEN")
+            if lock["session_id"] != session:
+                return ok("NOT_OWNER")
+            if op == "renew_lock":
+                lock["lease_epoch"] += 1
+                return ok("RENEWED", {"lease_epoch": lock["lease_epoch"]})
+            if op == "release_lock":
+                del locks[element["element_id"]]
+                return ok("RELEASED")
+            if element["version"] != args["expected_version"]:
+                return ok("VERSION_CONFLICT", {"element_version": element["version"],
+                                               "min_commit_index": FakeClient.applied})
+            if op == "update_element":
+                element["configuration"].update(args["patch"])
+                element["version"] += 1
+                return ok("SAVED", {"element_version": element["version"]})
+            slide["elements"].remove(element)
+            locks.pop(element["element_id"], None)
+            return ok("DELETED")
+        if op in {"create_slide", "delete_slide", "reorder_slides"}:
+            if args["expected_deck_version"] != deck.get("deck_version", 1):
+                return ok("STRUCTURE_VERSION_CONFLICT")
+            deck["deck_version"] = deck.get("deck_version", 1) + 1
+            if op == "create_slide":
+                deck["slides"].append(args["slide"])
+                return ok("CREATED")
+            if op == "delete_slide":
+                deck["slides"] = [sl for sl in deck["slides"] if sl["metadata"]["slide_id"] != args["slide_id"]]
+                return ok("DELETED")
+            order = {slide_id: index for index, slide_id in enumerate(args["slide_ids"])}
+            deck["slides"].sort(key=lambda sl: order[sl["metadata"]["slide_id"]])
+            return ok("REORDERED")
+        if op == "update_deck_settings":
+            current = deck.get("deck_settings_version", 0)
+            if args["expected_deck_settings_version"] != current:
+                return ok("DECK_SETTINGS_VERSION_CONFLICT", {"deck_settings_version": current})
+            deck["deck_settings_version"] = current + 1
+            deck.update({key: value for key, value in args["patch"].items() if key in {"name"}})
+            return ok("DECK_SETTINGS_UPDATED", {"deck_settings_version": current + 1})
+        if op == "update_slide_settings":
+            slide = next(sl for sl in deck["slides"] if sl["metadata"]["slide_id"] == args["slide_id"])
+            current = slide["metadata"].get("slide_settings_version", 0)
+            if args["expected_slide_settings_version"] != current:
+                return ok("SLIDE_SETTINGS_VERSION_CONFLICT", {"slide_settings_version": current})
+            slide["metadata"].update(args["patch"], slide_settings_version=current + 1)
+            return ok("SLIDE_SETTINGS_UPDATED", {"slide_settings_version": current + 1})
+        return ok("OK")
 
     def login(self, request_id, email, password):
         self.logins.append((request_id, email))
@@ -529,6 +639,170 @@ class WatchTests(GatewayTestBase):
         self.assertEqual(self.gateway.seat("a").snapshots, {})
 
 
+RECT = {"x": 1000, "y": 1000, "width": 4000, "height": 2000, "scale_basis_points": 10000,
+        "rotation_centidegrees": 0, "fill": "#1F5BD6FF", "border_color": "#000000FF",
+        "border_style": "solid", "border_thickness": 100}
+
+
+class EditingTests(GatewayTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.gateway.login("a", SOFIA[0], "pw")
+        self.gateway.login("b", SANTIAGO[0], "pw")
+        self.gateway.create_deck("a", "Editable")
+        self.deck_id = next(iter(FakeClient.decks))
+        self.deck = FakeClient.decks[self.deck_id]
+        self.slide_id = self.deck["slides"][0]["metadata"]["slide_id"]
+        self.deck["grants"][SANTIAGO[1]] = "EDIT"
+        time.sleep(0.2)
+        self.events = self.gateway.events.subscribe("a")
+        self.open("a")
+
+    def open(self, seat: str) -> None:
+        self.gateway.set_watch(seat, self.deck_id)
+        time.sleep(0.15)
+        self.gateway.refresh_watch(seat)
+
+    def create(self, seat: str = "a", config: dict | None = None) -> dict:
+        code, body = self.gateway.create_element(seat, self.deck_id, self.slide_id,
+                                                 {"kind": "rectangle", "configuration": config or RECT})
+        self.assertEqual(code, 200, body)
+        return body
+
+    def drain_types(self) -> list[str]:
+        types = []
+        while not self.events.empty():
+            types.append(self.events.get_nowait()["type"])
+        return types
+
+    def calls(self, seat: str, op: str) -> list[tuple[str, str, dict]]:
+        return [call for call in self.gateway.seat(seat).client.calls if call[1] == op]
+
+    def test_edits_need_an_open_deck_and_a_signed_in_seat(self) -> None:
+        self.assertEqual(self.gateway.create_element("b", self.deck_id, self.slide_id,
+                                                     {"kind": "rectangle", "configuration": RECT})[1]["status"],
+                         "DECK_NOT_OPEN")
+        self.assertEqual(self.gateway.edit("a", "not-a-uuid", "acquire_lock", {})[0], 400)
+        self.assertEqual(self.gateway.edit("a", self.deck_id, "renew_lock", {})[0], 400, "renewal is not an edit")
+        self.gateway.logout("b")
+        self.assertEqual(self.gateway.edit("b", self.deck_id, "acquire_lock", {})[0], 401)
+
+    def test_create_element_is_journaled_sent_and_its_lock_kept(self) -> None:
+        body = self.create()
+        self.assertEqual(body["status"], "CREATED_AND_LOCKED")
+        self.assertEqual(body["intention"]["lifecycle"], "COMMITTED")
+        [(request_id, _, args)] = self.calls("a", "create_element")
+        self.assertEqual(request_id, body["intention"]["request_id"], "the journal's request ID reaches the wire")
+        self.assertEqual(args["session_id"], self.gateway.seat("a").session_id)
+        journal = self.state_dir / "a" / "journals" / SOFIA[1] / f"{self.deck_id}.jsonl"
+        self.assertTrue(journal.exists())
+        self.assertNotIn(SECRET_TOKEN, journal.read_text())
+        element_id = body["intention"]["element_id"]
+        self.assertEqual(self.gateway.seat("a").held_locks, {(self.deck_id, element_id): 1})
+        self.assertIn("journal", self.drain_types())
+
+    def test_invalid_elements_and_patches_are_rejected_before_journaling(self) -> None:
+        code, body = self.gateway.create_element("a", self.deck_id, self.slide_id,
+                                                 {"kind": "square", "configuration": RECT})
+        self.assertEqual((code, body["status"]), (400, "INVALID_ELEMENT"))
+        self.assertIn("equal width and height", body["detail"])
+        created = self.create()
+        self.gateway.refresh_watch("a")
+        element_id = created["intention"]["element_id"]
+        code, body = self.gateway.update_element("a", self.deck_id, element_id, {
+            "patch": {"fill": "blue"}, "fencing_token": 1, "expected_version": 1})
+        self.assertEqual((code, body["status"]), (400, "INVALID_ELEMENT"))
+        self.assertEqual(self.calls("a", "update_element"), [])
+        self.assertEqual(self.gateway.journal_state("a", self.deck_id)[1]["intentions"][-1]["operation"],
+                         "create_element")
+
+    def test_update_saves_and_a_stale_version_needs_reconciliation(self) -> None:
+        element_id = self.create()["intention"]["element_id"]
+        self.gateway.refresh_watch("a")
+        code, body = self.gateway.update_element("a", self.deck_id, element_id, {
+            "patch": {"x": 9000}, "fencing_token": 1, "expected_version": 1})
+        self.assertEqual((body["status"], body["result"]["value"]["element_version"]), ("SAVED", 2))
+        _, body = self.gateway.update_element("a", self.deck_id, element_id, {
+            "patch": {"x": 100}, "fencing_token": 1, "expected_version": 1})
+        self.assertEqual((body["status"], body["intention"]["lifecycle"]),
+                         ("VERSION_CONFLICT", "NEEDS_MANUAL_RECONCILIATION"))
+
+    def test_a_lock_held_by_another_seat_is_reported_by_name(self) -> None:
+        element_id = self.create()["intention"]["element_id"]
+        self.open("b")
+        code, body = self.gateway.element_action("b", self.deck_id, element_id, "acquire_lock", {})
+        self.assertEqual(body["status"], "LOCKED")
+        self.assertEqual(body["result"]["value"]["holder"]["first_name"], "Sofia")
+        self.assertNotIn("owner_session", json.dumps(body))
+        self.assertNotIn(self.gateway.seat("a").session_id, json.dumps(body))
+        # After Sofia releases, Santiago can take it.
+        self.gateway.element_action("a", self.deck_id, element_id, "release_lock", {"fencing_token": 1})
+        self.assertEqual(self.gateway.seat("a").held_locks, {})
+        _, body = self.gateway.element_action("b", self.deck_id, element_id, "acquire_lock", {})
+        self.assertEqual((body["status"], body["result"]["value"]["fencing_token"]), ("LOCK_ACQUIRED", 2))
+
+    def test_a_view_participant_journals_but_nothing_is_sent(self) -> None:
+        self.deck["grants"][SANTIAGO[1]] = "VIEW"
+        self.open("b")
+        code, body = self.gateway.create_element("b", self.deck_id, self.slide_id,
+                                                 {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual((code, body["status"]), (200, "PENDING_SYNC"))
+        self.assertEqual(self.calls("b", "create_element"), [], "a suspended gate never transmits")
+
+    def test_transient_failure_keeps_the_intention_and_a_later_tick_sends_the_same_id(self) -> None:
+        FakeClient.call_script = [{"ok": False, "error": "NO_LEADER"}] * 1000
+        # query_grants also fails, so the gate stays suspended: nothing is lost.
+        _, body = self.gateway.create_element("a", self.deck_id, self.slide_id,
+                                              {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual(body["status"], "PENDING_SYNC")
+        request_id = body["intention"]["request_id"]
+        FakeClient.call_script = []
+        self.gateway.synchronize_journals("a")
+        [(sent_id, _, _)] = self.calls("a", "create_element")
+        self.assertEqual(sent_id, request_id)
+        state = self.gateway.journal_state("a", self.deck_id)[1]
+        self.assertEqual(state["intentions"][-1]["lifecycle"], "COMMITTED")
+
+    def test_held_locks_are_renewed_and_dropped_when_stale(self) -> None:
+        element_id = self.create()["intention"]["element_id"]
+        self.gateway.renew_held_locks("a")
+        [(_, _, args)] = self.calls("a", "renew_lock")
+        self.assertEqual((args["element_id"], args["fencing_token"]), (element_id, 1))
+        self.deck["locks"].pop(element_id)  # e.g. expired on the server
+        self.gateway.renew_held_locks("a")
+        self.assertEqual(self.gateway.seat("a").held_locks, {})
+
+    def test_slide_and_settings_edits_carry_rendered_versions(self) -> None:
+        _, body = self.gateway.slide_action("a", self.deck_id, "create_slide", None,
+                                            {"expected_deck_version": 1, "insert_after_slide_id": self.slide_id})
+        self.assertEqual(body["status"], "CREATED")
+        _, body = self.gateway.slide_action("a", self.deck_id, "create_slide", None, {"expected_deck_version": 1})
+        self.assertEqual(body["status"], "STRUCTURE_VERSION_CONFLICT")
+        self.gateway.refresh_watch("a")
+        new_order = [sl["metadata"]["slide_id"] for sl in reversed(self.deck["slides"])]
+        _, body = self.gateway.slide_action("a", self.deck_id, "reorder_slides", None,
+                                            {"expected_deck_version": 2, "slide_ids": new_order})
+        self.assertEqual(body["status"], "REORDERED")
+        self.assertEqual(self.gateway.slide_action("a", self.deck_id, "update_slide_settings", self.slide_id, {
+            "expected_slide_settings_version": 0, "patch": {"background": "red"}})[0], 400)
+        _, body = self.gateway.slide_action("a", self.deck_id, "update_slide_settings", self.slide_id, {
+            "expected_slide_settings_version": 0, "patch": {"background": "#000000FF"}})
+        self.assertEqual(body["status"], "SLIDE_SETTINGS_UPDATED")
+        self.assertEqual(self.gateway.update_deck_settings("a", self.deck_id, {
+            "expected_deck_settings_version": 0, "patch": {}})[0], 400)
+        _, body = self.gateway.update_deck_settings("a", self.deck_id, {
+            "expected_deck_settings_version": 0, "patch": {"name": "Renamed"}})
+        self.assertEqual(body["status"], "DECK_SETTINGS_UPDATED")
+
+    def test_journals_survive_sign_out_for_the_same_account(self) -> None:
+        self.create()
+        self.gateway.logout("a")
+        self.gateway.login("a", SOFIA[0], "pw")
+        self.open("a")
+        intentions = self.gateway.journal_state("a", self.deck_id)[1]["intentions"]
+        self.assertEqual([i["operation"] for i in intentions], ["create_element"])
+
+
 class HttpTests(GatewayTestBase):
     def setUp(self) -> None:
         super().setUp()
@@ -610,6 +884,30 @@ class HttpTests(GatewayTestBase):
         sock.close()
         for event_type in (b"event: deck", b"event: slide", b"event: locks"):
             self.assertIn(event_type, received)
+
+    def test_editing_routes_map_verbs_and_require_json(self) -> None:
+        from ui_gateway import _mutation_route
+        deck, slide, element = str(uuid4()), str(uuid4()), str(uuid4())
+        for method, rest in (("PATCH", ["decks", deck, "settings"]), ("POST", ["decks", deck, "slides"]),
+                             ("DELETE", ["decks", deck, "slides", slide]), ("PUT", ["decks", deck, "slide-order"]),
+                             ("PATCH", ["decks", deck, "slides", slide, "settings"]),
+                             ("POST", ["decks", deck, "slides", slide, "elements"]),
+                             ("POST", ["decks", deck, "elements", element, "lock"]),
+                             ("DELETE", ["decks", deck, "elements", element, "lock"]),
+                             ("PATCH", ["decks", deck, "elements", element]),
+                             ("DELETE", ["decks", deck, "elements", element])):
+            self.assertIsNotNone(_mutation_route(method, rest), (method, rest))
+        self.assertIsNone(_mutation_route("GET", ["decks", deck, "settings"]))
+        self.assertIsNone(_mutation_route("DELETE", ["decks"]))
+        self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})
+        code, text = self.request("DELETE", f"/api/seats/a/decks/{deck}/elements/{element}",
+                                  {"fencing_token": 1, "expected_version": 1}, content_type="text/plain")
+        self.assertEqual(code, 415)
+        code, text = self.request("DELETE", f"/api/seats/a/decks/{deck}/elements/{element}",
+                                  {"fencing_token": 1, "expected_version": 1})
+        self.assertEqual((code, json.loads(text)["status"]), (409, "DECK_NOT_OPEN"))
+        code, text = self.request("GET", f"/api/seats/a/decks/{deck}/journal")
+        self.assertEqual((code, json.loads(text)["intentions"]), (200, []))
 
     def test_cluster_endpoint(self) -> None:
         code, text = self.request("GET", "/api/cluster")

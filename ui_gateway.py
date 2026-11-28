@@ -27,6 +27,10 @@ from uuid import UUID, uuid4
 from auth_catalog import load_account_catalog
 from auth_dto import is_auth_secret_key, normalize_registered_email
 from authenticated_client import AuthenticatedClient
+from client_journal import EDIT_OPERATIONS, Intention, JournaledClient, Lifecycle, LocalIntentionRejected
+from command_dto import (
+    DeckSettingsPatchDTO, PresentationElementDTO, SlideMetadataDTO, SlideSettingsPatchDTO,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -36,9 +40,11 @@ DEFAULT_RETRY_DEADLINE = 10.0
 CLUSTER_POLL_INTERVAL = 1.0
 DECK_LIST_POLL_INTERVAL = 2.0
 VIEW_POLL_INTERVAL = 0.5
+LOCK_RENEWAL_INTERVAL = float(os.environ.get("LOCK_RENEWAL_INTERVAL", "3.0"))
+JOURNAL_EVENT_LIMIT = 50
 # Event types derived from a seat's watched deck; cached so a reconnecting stream
 # can be sent the current state straight away.
-WATCH_EVENTS = ("deck", "slide", "locks")
+WATCH_EVENTS = ("deck", "slide", "locks", "journal")
 NEW_DECK_SIZE = (1280, 720)
 NEW_SLIDE_BACKGROUND = "#FFFFFFFF"
 MAX_DECK_NAME = 120
@@ -204,6 +210,17 @@ class Seat:
         # The deck and slide this seat's pane shows; None stops content polling.
         self.watch: dict | None = None
         self.snapshots: dict[str, dict] = {}  # last published event per WATCH_EVENTS type
+        # Journal-backed editing (ADR-004/016): one JournaledClient per deck for this sign-in.
+        self.journals: dict[str, JournaledClient] = {}
+        self.edit_lock = threading.Lock()  # serializes journal access for this seat
+        # Locks this seat holds and keeps renewing: (deck_id, element_id) -> fencing token.
+        self.held_locks: dict[tuple[str, str], int] = {}
+        self.online = True
+
+    def reset_session(self) -> None:
+        """Forget per-sign-in state. Journals stay on disk for the account."""
+        self.journals, self.held_locks = {}, {}
+        self.clear_watch()
 
     def clear_watch(self) -> None:
         self.watch, self.snapshots = None, {}
@@ -261,7 +278,7 @@ class Gateway:
 
     def start(self) -> None:
         for name, target in (("ui-cluster-poller", self._poll_cluster), ("ui-deck-poller", self._poll_decks),
-                             ("ui-view-poller", self._poll_views)):
+                             ("ui-view-poller", self._poll_views), ("ui-lock-renewer", self._renew_locks)):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._pollers.append(thread)
@@ -292,12 +309,25 @@ class Gateway:
         """Refresh each watched deck about twice a second (protected leader reads)."""
         while not self._stop.is_set():
             for seat in self.seats.values():
-                if seat.watch is not None and self.events.subscriber_count(seat.seat_id):
-                    try:
+                if not self.events.subscriber_count(seat.seat_id):
+                    continue
+                try:
+                    if seat.watch is not None:
                         self.refresh_watch(seat.seat_id)
+                    self.synchronize_journals(seat.seat_id)
+                except Exception:
+                    pass
+            self._stop.wait(VIEW_POLL_INTERVAL)
+
+    def _renew_locks(self) -> None:
+        """Renew this gateway's held locks while their seat's stream is connected (decision 27)."""
+        while not self._stop.wait(LOCK_RENEWAL_INTERVAL):
+            for seat in self.seats.values():
+                if seat.online and seat.held_locks and self.events.subscriber_count(seat.seat_id):
+                    try:
+                        self.renew_held_locks(seat.seat_id)
                     except Exception:
                         pass
-            self._stop.wait(VIEW_POLL_INTERVAL)
 
     # -- views -------------------------------------------------------------
 
@@ -384,6 +414,7 @@ class Gateway:
                     return 409, {"status": "SEAT_ACCOUNT_IN_USE", "seat": seat.view()}
                 profile = signed_in
                 seat.user, seat.session_id = dict(signed_in), str(uuid4())
+                seat.reset_session()
             finally:
                 if seat.user is None and profile is not None:
                     self._release(profile["user_id"], seat_id)
@@ -411,7 +442,7 @@ class Gateway:
                 seat.client, seat.client_nodes = None, None
             self._release(seat.user["user_id"], seat_id)
             seat.user, seat.session_id, seat.decks = None, None, None
-            seat.clear_watch()
+            seat.reset_session()
         self.events.publish("seat", seat.view(), seat_id=seat_id)
         return 200, {"status": "SIGNED_OUT", "revoked": revoked, "revoke_status": revoke_status,
                      "seat": seat.view()}
@@ -450,7 +481,7 @@ class Gateway:
             seat.client, seat.client_nodes = None, None
             self._release(user["user_id"], seat.seat_id)
             seat.user, seat.session_id, seat.decks = None, None, None
-            seat.clear_watch()
+            seat.reset_session()
         self.events.publish("seat", {**seat.view(), "reason": "REAUTH_REQUIRED"}, seat_id=seat.seat_id)
 
     def _owner(self, user_id: str) -> dict:
@@ -635,6 +666,7 @@ class Gateway:
             "deck_id": deck_id, "slide_id": slide_id, "slide": slide["slide"],
             "deck_version": slide["deck_version"], "applied_index": slide["applied_index"],
         })
+        self._record_projection(seat, deck_id, deck, slide)
         locks: dict[str, dict] = {}
         applied = slide["applied_index"]
         for element in slide["slide"]["elements"]:
@@ -649,8 +681,286 @@ class Gateway:
                     "holder": holder, "mine": holder is not None and holder["seat_id"] == seat_id,
                     "fencing_token": lock.get("fencing_token"), "lease_epoch": lock.get("lease_epoch"),
                 }
+        with seat.lock:
+            # Stop renewing locks this seat no longer holds on the viewed slide.
+            for element in slide["slide"]["elements"]:
+                key = (deck_id, element["element_id"])
+                held = locks.get(element["element_id"])
+                if key in seat.held_locks and not (held and held["mine"]):
+                    seat.held_locks.pop(key, None)
         self._emit_watch(seat, watch, "locks", {"deck_id": deck_id, "slide_id": slide_id, "locks": locks,
                                                 "applied_index": applied})
+
+    # -- journal-backed editing (ADR-004, ADR-016, ADR-020) ----------------------
+
+    def _journal(self, seat: Seat, deck_id: str) -> JournaledClient:
+        """This sign-in's journal for one deck; files persist per account and deck."""
+
+        journal = seat.journals.get(deck_id)
+        if journal is not None:
+            return journal
+        user, client = seat.user, seat.client
+        directory = seat.directory / "journals" / user["user_id"]
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        replica = (self._last_cluster or {}).get("leader") or sorted(seat.client_nodes or {"n1": ""})[0]
+        transport = _JournalTransport(self, client)
+        journal = JournaledClient(
+            client.client_id, directory / f"{deck_id}.jsonl", seat.session_id,
+            request_sender=transport.send, local_replica=replica, leader_replica=replica,
+            user_id=user["user_id"], deck_id=deck_id,
+        )
+        seat.journals[deck_id] = journal
+        return journal
+
+    def _record_projection(self, seat: Seat, deck_id: str, deck: dict, slide: dict | None) -> None:
+        """Tell the deck's journal which slides and elements exist, from the latest reads."""
+
+        journal = seat.journals.get(deck_id)
+        if journal is None:
+            return
+        slides = {slide_id: {"metadata": {"slide_id": slide_id}, "elements": []}
+                  for slide_id in deck["slide_ids"]}
+        applied = deck["applied_index"]
+        if slide is not None and slide.get("slide"):
+            slides[slide["slide"]["metadata"]["slide_id"]] = slide["slide"]
+            applied = max(applied, slide["applied_index"])
+        with seat.edit_lock:
+            journal.outbox.record_base_projection({
+                "deck_id": deck_id, "applied_index": applied, "deck_version": deck["deck_version"],
+                "deck_settings_version": deck.get("deck_settings_version"), "slide_ids": deck["slide_ids"],
+                "metadata": None, "slides": slides, "elements": {}, "locks": {},
+            })
+
+    def _journal_view(self, deck_id: str, journal: JournaledClient) -> dict:
+        intentions = journal.outbox.intentions()[-JOURNAL_EVENT_LIMIT:]
+        return {
+            "deck_id": deck_id,
+            "gate": {key: journal.outbox.gate[key] for key in (
+                "suspended", "requires_explicit_reconciliation", "last_observed_access")},
+            "intentions": [_intention_summary(intention) for intention in intentions],
+        }
+
+    def _publish_journal(self, seat: Seat, deck_id: str, journal: JournaledClient) -> None:
+        view = self._journal_view(deck_id, journal)
+        with seat.lock:
+            if seat.snapshots.get("journal") == view:
+                return
+            if seat.watch is not None and seat.watch["deck_id"] == deck_id:
+                seat.snapshots["journal"] = view
+        self.events.publish("journal", view, seat_id=seat.seat_id)
+
+    def _track_locks(self, seat: Seat, deck_id: str, intention: Intention) -> None:
+        """Keep renewing locks this seat's committed intentions acquired; stop on release."""
+
+        if intention.lifecycle is not Lifecycle.COMMITTED:
+            return
+        element_id = intention.arguments.get("element_id") or (
+            intention.arguments.get("element") or {}).get("element_id")
+        value = (intention.result or {}).get("value") or {}
+        key = (deck_id, str(element_id))
+        with seat.lock:
+            if intention.operation in {"create_element", "acquire_lock"} and isinstance(
+                    value.get("fencing_token"), int):
+                seat.held_locks[key] = value["fencing_token"]
+            elif intention.operation in {"release_lock", "delete_element"}:
+                seat.held_locks.pop(key, None)
+
+    def _ensure_permission(self, journal: JournaledClient) -> None:
+        """Open a fresh journal's gate with a current role read (it starts suspended)."""
+
+        gate = journal.outbox.gate
+        if gate["suspended"] and not gate["requires_explicit_reconciliation"]:
+            journal.refresh_permission()
+
+    def edit(self, seat_id: str, deck_id: object, operation: str, arguments: dict) -> tuple[int, dict]:
+        """Journal one editing intention and try to send it now (spec decisions 15-17)."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        if operation not in EDIT_OPERATIONS or operation == "renew_lock":
+            return 400, {"status": "INVALID_REQUEST"}
+        try:
+            deck_id = str(UUID(str(deck_id)))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        with seat.lock:
+            if seat.user is None or seat.client is None:
+                return 401, {"status": "NOT_SIGNED_IN"}
+            watching = seat.watch is not None and seat.watch["deck_id"] == deck_id
+            deck, slide = seat.snapshots.get("deck"), seat.snapshots.get("slide")
+            online = seat.online
+        if not watching or deck is None:
+            return 409, {"status": "DECK_NOT_OPEN"}
+        with seat.edit_lock:
+            journal = self._journal(seat, deck_id)
+        self._record_projection(seat, deck_id, deck, slide)
+        with seat.edit_lock:
+            try:
+                if online:
+                    self._ensure_permission(journal)
+                intention = journal.enqueue(operation, {"deck_id": deck_id, **arguments})
+            except LocalIntentionRejected as error:
+                return 409, {"status": "LOCAL_REJECTED", "detail": str(error)}
+            if online:
+                journal.synchronize()
+            intention = journal.outbox.get(intention.request_id)
+        self._track_locks(seat, deck_id, intention)
+        self._publish_journal(seat, deck_id, journal)
+        threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
+        result = intention.result if intention.lifecycle is not Lifecycle.PENDING_SYNC else None
+        status = (result or {}).get("status") or intention.lifecycle.value
+        body = {"status": status, "intention": _intention_summary(intention)}
+        if result is not None:
+            body["result"] = self._public_result(result)
+        return 200, body
+
+    def _public_result(self, result: dict) -> dict:
+        """A committed result for the browser: lock owners by name, never by session."""
+
+        value = dict(result.get("value") or {})
+        owner_session = value.pop("owner_session", None)
+        if owner_session is not None:
+            holder = self._lock_holder(owner_session)
+            value["holder"] = None if holder is None else {
+                key: holder[key] for key in ("seat_id", "first_name", "last_name", "email")}
+        return {**result, "value": value}
+
+    def synchronize_journals(self, seat_id: str) -> None:
+        """Send any eligible queued intentions (poll tick); publishes journal changes."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None or not seat.online or seat.user is None:
+            return
+        for deck_id, journal in list(seat.journals.items()):
+            with seat.edit_lock:
+                pending = [i for i in journal.outbox.intentions() if i.lifecycle is Lifecycle.PENDING_SYNC]
+                if not pending:
+                    continue
+                self._ensure_permission(journal)
+                sent = journal.synchronize()
+            for intention in sent:
+                self._track_locks(seat, deck_id, journal.outbox.get(intention.request_id))
+            self._publish_journal(seat, deck_id, journal)
+
+    def journal_state(self, seat_id: str, deck_id: object) -> tuple[int, dict]:
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        try:
+            deck_id = str(UUID(str(deck_id)))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        if seat.user is None:
+            return 401, {"status": "NOT_SIGNED_IN"}
+        with seat.edit_lock:
+            journal = self._journal(seat, deck_id)
+            return 200, {"status": "OK", **self._journal_view(deck_id, journal)}
+
+    def renew_held_locks(self, seat_id: str) -> None:
+        """One renewal pass. Renewal is lock maintenance, not a journaled edit."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return
+        with seat.lock:
+            held = dict(seat.held_locks)
+            session_id = seat.session_id
+        for (deck_id, element_id), token in held.items():
+            _, response, _ = self._signed_in_call(seat_id, "renew_lock", {
+                "deck_id": deck_id, "element_id": element_id, "session_id": session_id,
+                "fencing_token": token}, retry=False)
+            if not response.get("ok"):
+                continue  # transient: try again next interval; expiry is the server's call
+            if response["result"].get("status") != "RENEWED":
+                with seat.lock:
+                    if seat.held_locks.get((deck_id, element_id)) == token:
+                        seat.held_locks.pop((deck_id, element_id), None)
+                threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
+
+    # -- edit request validation (before anything is journaled) ------------------
+
+    def _element_config(self, seat_id: str, element_id: str) -> tuple[str, dict] | None:
+        slide = (self.seats[seat_id].snapshots.get("slide") or {}).get("slide") or {}
+        for element in slide.get("elements", ()):
+            if element["element_id"] == element_id:
+                return element["kind"], element["configuration"]
+        return None
+
+    def create_element(self, seat_id: str, deck_id: object, slide_id: object, body: dict) -> tuple[int, dict]:
+        try:
+            element = PresentationElementDTO.model_validate({
+                "element_id": str(uuid4()), "kind": body.get("kind"), "version": 1,
+                "configuration": body.get("configuration")}).model_dump(mode="json")
+            slide = str(UUID(str(slide_id)))
+        except (ValueError, TypeError) as error:
+            return 400, {"status": "INVALID_ELEMENT", "detail": _first_error(error)}
+        return self.edit(seat_id, deck_id, "create_element", {"slide_id": slide, "element": element})
+
+    def update_element(self, seat_id: str, deck_id: object, element_id: object, body: dict) -> tuple[int, dict]:
+        try:
+            element = str(UUID(str(element_id)))
+            patch, token, expected = body["patch"], int(body["fencing_token"]), int(body["expected_version"])
+            if not isinstance(patch, dict) or not patch:
+                raise ValueError("patch must be a non-empty object")
+        except (KeyError, TypeError, ValueError):
+            return 400, {"status": "INVALID_REQUEST"}
+        current = self._element_config(seat_id, element)
+        if current is not None:
+            try:
+                PresentationElementDTO.model_validate({
+                    "element_id": element, "kind": current[0], "configuration": {**current[1], **patch}})
+            except ValueError as error:
+                return 400, {"status": "INVALID_ELEMENT", "detail": _first_error(error)}
+        return self.edit(seat_id, deck_id, "update_element", {
+            "element_id": element, "fencing_token": token, "expected_version": expected, "patch": patch})
+
+    def element_action(self, seat_id: str, deck_id: object, element_id: object, operation: str,
+                       body: dict) -> tuple[int, dict]:
+        """acquire_lock, release_lock and delete_element."""
+        try:
+            arguments: dict[str, Any] = {"element_id": str(UUID(str(element_id)))}
+            if operation in {"release_lock", "delete_element"}:
+                arguments["fencing_token"] = int(body["fencing_token"])
+            if operation == "delete_element":
+                arguments["expected_version"] = int(body["expected_version"])
+        except (KeyError, TypeError, ValueError):
+            return 400, {"status": "INVALID_REQUEST"}
+        return self.edit(seat_id, deck_id, operation, arguments)
+
+    def slide_action(self, seat_id: str, deck_id: object, operation: str, slide_id: object,
+                     body: dict) -> tuple[int, dict]:
+        """create_slide, delete_slide, reorder_slides and update_slide_settings."""
+        try:
+            if operation == "update_slide_settings":
+                patch = SlideSettingsPatchDTO.model_validate(body.get("patch")).model_dump(mode="json")
+                arguments: dict[str, Any] = {
+                    "slide_id": str(UUID(str(slide_id))), "patch": patch,
+                    "expected_slide_settings_version": int(body["expected_slide_settings_version"])}
+            else:
+                arguments = {"expected_deck_version": int(body["expected_deck_version"])}
+                if operation == "create_slide":
+                    metadata = SlideMetadataDTO.model_validate({
+                        "slide_id": str(uuid4()), "background": body.get("background", "#FFFFFFFF")})
+                    arguments["slide"] = {"metadata": metadata.model_dump(mode="json"), "elements": []}
+                    after = body.get("insert_after_slide_id")
+                    arguments["insert_after_slide_id"] = None if after is None else str(UUID(str(after)))
+                elif operation == "delete_slide":
+                    arguments["slide_id"] = str(UUID(str(slide_id)))
+                elif operation == "reorder_slides":
+                    arguments["slide_ids"] = [str(UUID(str(item))) for item in body["slide_ids"]]
+        except (KeyError, TypeError, ValueError) as error:
+            return 400, {"status": "INVALID_REQUEST", "detail": _first_error(error)}
+        return self.edit(seat_id, deck_id, operation, arguments)
+
+    def update_deck_settings(self, seat_id: str, deck_id: object, body: dict) -> tuple[int, dict]:
+        try:
+            patch = DeckSettingsPatchDTO.model_validate(body.get("patch")).model_dump(mode="json", exclude_none=True)
+            expected = int(body["expected_deck_settings_version"])
+        except (KeyError, TypeError, ValueError) as error:
+            return 400, {"status": "INVALID_REQUEST", "detail": _first_error(error)}
+        return self.edit(seat_id, deck_id, "update_deck_settings",
+                         {"expected_deck_settings_version": expected, "patch": patch})
 
     def _reserve(self, user_id: str, seat_id: str) -> bool:
         with self._accounts_lock:
@@ -666,9 +976,94 @@ class Gateway:
                 del self._reserved_accounts[user_id]
 
 
+class _JournalTransport:
+    """The sender a seat's journals call; it exposes the account checks JournaledClient expects.
+
+    Sends go through the gateway's exact-ID retry, so a journal sees a transient
+    failure only after the deadline and keeps the intention queued.
+    """
+
+    def __init__(self, gateway: Gateway, client: AuthenticatedClient) -> None:
+        self._gateway, self._client = gateway, client
+
+    @property
+    def client_id(self) -> str:
+        return self._client.client_id
+
+    @property
+    def current_user_id(self) -> str | None:
+        return self._client.current_user_id
+
+    def register_deck_gate(self, user_id: str, deck_id: str, gate: object) -> None:
+        self._client.register_deck_gate(user_id, deck_id, gate)
+
+    def send(self, operation: str, arguments: dict, request_id: str, node: str) -> dict:
+        return self._gateway._retry(lambda: self._client.call(request_id, operation, arguments))
+
+
+def _intention_summary(intention: Intention) -> dict:
+    arguments = intention.arguments
+    return {
+        "request_id": intention.request_id, "operation": intention.operation,
+        "lifecycle": intention.lifecycle.value, "status": (intention.result or {}).get("status"),
+        "reason": intention.reason,
+        "element_id": arguments.get("element_id") or (arguments.get("element") or {}).get("element_id"),
+        "slide_id": arguments.get("slide_id"),
+    }
+
+
+def _first_error(error: Exception) -> str:
+    errors = getattr(error, "errors", None)
+    if callable(errors):
+        try:
+            first = errors()[0]
+            return str(first.get("msg", error))
+        except Exception:
+            pass
+    return str(error).splitlines()[0] if str(error) else type(error).__name__
+
+
 # ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
+
+Route = Callable[[Gateway, str, dict], tuple[int, dict]]
+
+
+def _mutation_route(method: str, rest: list[str]) -> Route | None:
+    """Map ``/api/seats/{seat}/<rest>`` to a gateway call; None when nothing matches."""
+
+    match (method, rest):
+        case ("POST", ["login"]):
+            return lambda g, seat, b: g.login(seat, b.get("email"), b.get("password"))
+        case ("POST", ["logout"]):
+            return lambda g, seat, b: g.logout(seat)
+        case ("POST", ["watch"]):
+            return lambda g, seat, b: g.set_watch(seat, b.get("deck_id"), b.get("slide_id"))
+        case ("POST", ["decks"]):
+            return lambda g, seat, b: g.create_deck(seat, b.get("name"))
+        case ("PATCH", ["decks", deck, "settings"]):
+            return lambda g, seat, b: g.update_deck_settings(seat, deck, b)
+        case ("POST", ["decks", deck, "slides"]):
+            return lambda g, seat, b: g.slide_action(seat, deck, "create_slide", None, b)
+        case ("DELETE", ["decks", deck, "slides", slide]):
+            return lambda g, seat, b: g.slide_action(seat, deck, "delete_slide", slide, b)
+        case ("PUT", ["decks", deck, "slide-order"]):
+            return lambda g, seat, b: g.slide_action(seat, deck, "reorder_slides", None, b)
+        case ("PATCH", ["decks", deck, "slides", slide, "settings"]):
+            return lambda g, seat, b: g.slide_action(seat, deck, "update_slide_settings", slide, b)
+        case ("POST", ["decks", deck, "slides", slide, "elements"]):
+            return lambda g, seat, b: g.create_element(seat, deck, slide, b)
+        case ("POST", ["decks", deck, "elements", element, "lock"]):
+            return lambda g, seat, b: g.element_action(seat, deck, element, "acquire_lock", b)
+        case ("DELETE", ["decks", deck, "elements", element, "lock"]):
+            return lambda g, seat, b: g.element_action(seat, deck, element, "release_lock", b)
+        case ("PATCH", ["decks", deck, "elements", element]):
+            return lambda g, seat, b: g.update_element(seat, deck, element, b)
+        case ("DELETE", ["decks", deck, "elements", element]):
+            return lambda g, seat, b: g.element_action(seat, deck, element, "delete_element", b)
+    return None
+
 
 def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHandler]:
     static_root = static_dir.resolve()
@@ -729,6 +1124,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                         return self._events(seat)
                     if parts[3:] == ["decks"]:
                         return self._json(*gateway.list_decks(seat.seat_id))
+                    if len(parts) == 6 and parts[3] == "decks" and parts[5] == "journal":
+                        return self._json(*gateway.journal_state(seat.seat_id, parts[4]))
                 return self._json(404, {"status": "NOT_FOUND"})
             except (BrokenPipeError, ConnectionResetError):
                 return None
@@ -736,23 +1133,30 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                 return self._json(500, {"status": "GATEWAY_ERROR"})
 
         def do_POST(self) -> None:  # noqa: N802
+            self._mutate("POST")
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._mutate("PUT")
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._mutate("PATCH")
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._mutate("DELETE")
+
+        def _mutate(self, method: str) -> None:
+            """Every state-changing request: JSON body required (ADR-020 §2.8)."""
             parts = self._route()
             try:
-                if len(parts) != 4 or parts[:2] != ["api", "seats"] or parts[3] not in {
-                        "login", "logout", "decks", "watch"}:
+                if len(parts) < 4 or parts[:2] != ["api", "seats"]:
+                    return self._json(404, {"status": "NOT_FOUND"})
+                route = _mutation_route(method, parts[3:])
+                if route is None:
                     return self._json(404, {"status": "NOT_FOUND"})
                 body = self._read_json()
                 if body is None:
                     return self._json(415, {"status": "UNSUPPORTED_MEDIA_TYPE"})
-                if parts[3] == "login":
-                    code, result = gateway.login(parts[2], body.get("email"), body.get("password"))
-                elif parts[3] == "decks":
-                    code, result = gateway.create_deck(parts[2], body.get("name"))
-                elif parts[3] == "watch":
-                    code, result = gateway.set_watch(parts[2], body.get("deck_id"), body.get("slide_id"))
-                else:
-                    code, result = gateway.logout(parts[2])
-                return self._json(code, result)
+                return self._json(*route(gateway, parts[2], body))
             except (BrokenPipeError, ConnectionResetError):
                 return None
             except Exception:

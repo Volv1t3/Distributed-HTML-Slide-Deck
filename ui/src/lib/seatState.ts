@@ -1,5 +1,6 @@
 import type {
-  AccessEvent, DeckList, DeckSummary, DeckView, GatewayEvent, LocksEvent, SeatId, SeatView, SlideEvent,
+  AccessEvent, DeckList, DeckSummary, DeckView, GatewayEvent, JournalView, LocksEvent, SeatId, SeatView,
+  SlideElement, SlideEvent,
 } from "./types";
 
 /** A deck this seat could see a moment ago and no longer can. */
@@ -21,11 +22,17 @@ export interface SeatState {
   /** The last role change on the open deck, shown until another deck opens. */
   accessChange: AccessEvent | null;
   removed: RemovedDeck | null;
+  /** The open deck's journal: this seat's intentions and its permission gate. */
+  journal: JournalView | null;
+  /** The element this seat is editing; only set while this seat holds its lock. */
+  selectedElementId: string | null;
   /** Set when the gateway signed the seat out because the cluster rejected its session. */
   notice: string | null;
 }
 
-const EMPTY_DECK = { deck: null, slide: null, locks: null, accessChange: null } as const;
+const EMPTY_DECK = {
+  deck: null, slide: null, locks: null, accessChange: null, journal: null, selectedElementId: null,
+} as const;
 
 export function initialSeatState(seatId: SeatId): SeatState {
   return {
@@ -40,7 +47,19 @@ export function openDeckState(state: SeatState, deckId: string | null): SeatStat
 }
 
 export function selectSlideState(state: SeatState, slideId: string): SeatState {
-  return { ...state, viewSlideId: slideId };
+  return { ...state, viewSlideId: slideId, selectedElementId: null };
+}
+
+export function selectElementState(state: SeatState, elementId: string | null): SeatState {
+  return { ...state, selectedElementId: elementId };
+}
+
+/** Keep a selection only while the element still exists on the shown slide. */
+function keepSelection(state: SeatState): SeatState {
+  const id = state.selectedElementId;
+  if (id === null) return state;
+  const exists = state.slide?.slide?.elements.some((element) => element.element_id === id) ?? false;
+  return exists ? state : { ...state, selectedElementId: null };
 }
 
 /** Close the open deck as removed. `known` is the state whose deck list still names it. */
@@ -84,11 +103,20 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
     }
     case "slide": {
       if (event.data.deck_id !== state.openDeckId || stale(state.slide, event.data)) return state;
-      return { ...state, slide: event.data };
+      return keepSelection({ ...state, slide: event.data });
     }
     case "locks": {
       if (event.data.deck_id !== state.openDeckId || stale(state.locks, event.data)) return state;
-      return { ...state, locks: event.data };
+      const next = { ...state, locks: event.data };
+      const id = state.selectedElementId;
+      // Editing ends when another session holds the lock. A read with no lock may predate
+      // this seat's own acquire, so it does not end editing; a later save reports expiry.
+      const lock = id === null ? undefined : event.data.locks[id];
+      return lock && !lock.mine ? { ...next, selectedElementId: null } : next;
+    }
+    case "journal": {
+      if (event.data.deck_id !== state.openDeckId) return state;
+      return { ...state, journal: event.data };
     }
     case "access": {
       if (event.data.deck_id !== state.openDeckId) return state;
@@ -114,6 +142,15 @@ export function openDeck(state: SeatState): DeckSummary | null {
 export function ownerName(deck: { owner: DeckSummary["owner"] }): string {
   const { first_name, last_name } = deck.owner;
   return [first_name, last_name].filter(Boolean).join(" ") || "Another account";
+}
+
+export function selectedElement(state: SeatState): SlideElement | null {
+  return state.slide?.slide?.elements.find((element) => element.element_id === state.selectedElementId) ?? null;
+}
+
+/** Intentions not yet settled by the cluster. */
+export function pendingCount(state: SeatState): number {
+  return state.journal?.intentions.filter((i) => i.lifecycle === "PENDING_SYNC" || i.lifecycle === "IN_FLIGHT").length ?? 0;
 }
 
 /** The slide the pane is showing: the slide event's, which follows the gateway's fallback. */

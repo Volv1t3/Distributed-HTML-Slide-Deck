@@ -19,8 +19,32 @@ const MESSAGES: Record<string, string> = {
   timeout: "The cluster took too long to answer. Try again.",
   GATEWAY_ERROR: "The UI gateway hit an unexpected error. Check its terminal output.",
   GATEWAY_UNREACHABLE: "The UI gateway isn't reachable. Start it with python3 ui_gateway.py.",
+  ACCESS_DENIED: "You can't edit this deck.",
+  LOCKED: "Someone else is editing this element.",
+  STALE_TOKEN: "Your lock on this element expired. Select it again to keep editing.",
+  NOT_OWNER: "Your lock on this element expired. Select it again to keep editing.",
+  VERSION_CONFLICT: "Someone saved this element first. Your change is kept in the journal for review.",
+  STRUCTURE_VERSION_CONFLICT: "The slides changed while you were working. Try again.",
+  DECK_SETTINGS_VERSION_CONFLICT: "Someone changed the deck settings first. Your change is kept for review.",
+  SLIDE_SETTINGS_VERSION_CONFLICT: "Someone changed this slide's background first. Your change is kept for review.",
+  PENDING_SYNC: "Saved in the journal. It will be sent when the cluster can take it.",
+  DECK_NOT_OPEN: "Open the deck again before editing.",
+  LOCAL_REJECTED: "That edit no longer fits the deck as this seat last saw it.",
+  INVALID_ELEMENT: "That value isn't allowed for this element.",
+  NOT_FOUND: "That item no longer exists.",
+  SLIDE_DELETED: "That slide was deleted.",
 };
 
 export function describeStatus(status: string): string {
   return MESSAGES[status] ?? `The cluster answered ${status}.`;
+}
+
+/** Plain-language line for an edit result; names the lock holder when the cluster says LOCKED. */
+export function describeEdit(result: { status: string; detail?: string; result?: { value?: { holder?: { first_name: string } | null } } }): string {
+  if (result.status === "LOCKED") {
+    const holder = result.result?.value?.holder;
+    return holder ? `${holder.first_name} is editing this element.` : "Another client is editing this element.";
+  }
+  if (result.status === "INVALID_ELEMENT" && result.detail) return `That value isn't allowed: ${result.detail}`;
+  return describeStatus(result.status);
 }
