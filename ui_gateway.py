@@ -34,6 +34,10 @@ HOST = "127.0.0.1"
 SEAT_IDS = ("a", "b")
 DEFAULT_RETRY_DEADLINE = 10.0
 CLUSTER_POLL_INTERVAL = 1.0
+DECK_LIST_POLL_INTERVAL = 2.0
+NEW_DECK_SIZE = (1280, 720)
+NEW_SLIDE_BACKGROUND = "#FFFFFFFF"
+MAX_DECK_NAME = 120
 STATUS_TIMEOUT = 0.6
 SSE_KEEPALIVE = 15.0
 
@@ -162,9 +166,10 @@ class EventHub:
             if subscriber in self._subscribers[seat_id]:
                 self._subscribers[seat_id].remove(subscriber)
 
-    def subscriber_count(self) -> int:
+    def subscriber_count(self, seat_id: str | None = None) -> int:
         with self._lock:
-            return sum(len(items) for items in self._subscribers.values())
+            return sum(len(items) for seat, items in self._subscribers.items()
+                       if seat_id is None or seat == seat_id)
 
     def publish(self, event_type: str, data: dict, *, seat_id: str | None = None) -> None:
         event = {"type": event_type, "data": public(data)}
@@ -191,6 +196,7 @@ class Seat:
         self.client_nodes: dict[str, str] | None = None
         self.user: dict | None = None
         self.session_id: str | None = None
+        self.decks: dict | None = None  # last published ``decks`` event for this sign-in
 
     def view(self) -> dict:
         return {"seat_id": self.seat_id, "signed_in": self.user is not None, "user": self.user}
@@ -239,24 +245,37 @@ class Gateway:
             self.seats[seat_id] = seat
         self._last_cluster: dict | None = None
         self._stop = threading.Event()
-        self._poller: threading.Thread | None = None
+        self._pollers: list[threading.Thread] = []
 
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
-        self._poller = threading.Thread(target=self._poll_cluster, name="ui-cluster-poller", daemon=True)
-        self._poller.start()
+        for name, target in (("ui-cluster-poller", self._poll_cluster), ("ui-deck-poller", self._poll_decks)):
+            thread = threading.Thread(target=target, name=name, daemon=True)
+            thread.start()
+            self._pollers.append(thread)
 
     def close(self) -> None:
         self._stop.set()
-        if self._poller is not None:
-            self._poller.join(timeout=2)
+        for thread in self._pollers:
+            thread.join(timeout=2)
         self.cluster.close()
 
     def _poll_cluster(self) -> None:
         while not self._stop.is_set():
             self.refresh_cluster()
             self._stop.wait(CLUSTER_POLL_INTERVAL)
+
+    def _poll_decks(self) -> None:
+        """Refresh each watched, signed-in seat's deck list (ADR-021 listing)."""
+        while not self._stop.is_set():
+            for seat in self.seats.values():
+                if seat.user is not None and self.events.subscriber_count(seat.seat_id):
+                    try:
+                        self.list_decks(seat.seat_id)
+                    except Exception:  # one seat's failure must not stop the poller
+                        pass
+            self._stop.wait(DECK_LIST_POLL_INTERVAL)
 
     # -- views -------------------------------------------------------------
 
@@ -347,6 +366,7 @@ class Gateway:
                 if seat.user is None and profile is not None:
                     self._release(profile["user_id"], seat_id)
         self.events.publish("seat", seat.view(), seat_id=seat_id)
+        threading.Thread(target=self.list_decks, args=(seat_id,), daemon=True).start()
         return 200, {"status": "AUTHENTICATED", "seat": seat.view()}
 
     def logout(self, seat_id: str) -> tuple[int, dict]:
@@ -368,10 +388,106 @@ class Gateway:
                 (seat.directory / "credential.json").unlink(missing_ok=True)
                 seat.client, seat.client_nodes = None, None
             self._release(seat.user["user_id"], seat_id)
-            seat.user, seat.session_id = None, None
+            seat.user, seat.session_id, seat.decks = None, None, None
         self.events.publish("seat", seat.view(), seat_id=seat_id)
         return 200, {"status": "SIGNED_OUT", "revoked": revoked, "revoke_status": revoke_status,
                      "seat": seat.view()}
+
+    # -- signed-in operations ----------------------------------------------
+
+    def _signed_in_call(self, seat_id: str, operation: str, args: dict) -> tuple[int, dict, Seat | None]:
+        """Send one operation for a signed-in seat; returns (http code, response, seat)."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"ok": False, "error": "UNKNOWN_SEAT"}, None
+        with seat.lock:
+            if seat.user is None or seat.client is None:
+                return 401, {"ok": False, "error": "NOT_SIGNED_IN"}, seat
+            nodes = self.cluster.nodes()
+            if nodes is None:
+                return 200, {"ok": False, "error": "CLUSTER_NOT_RUNNING"}, seat
+            client, user = self._client_for(seat, nodes), seat.user
+        request_id = f"ui-{seat_id}-{operation}-{uuid4()}"
+        response = self._retry(lambda: client.call(request_id, operation, args))
+        if not response.get("ok") and response.get("error") == "REAUTH_REQUIRED":
+            self._expire_session(seat, user)
+        return 200, response, seat
+
+    def _expire_session(self, seat: Seat, user: dict) -> None:
+        """The cluster no longer accepts this seat's bearer: sign the seat out locally."""
+
+        with seat.lock:
+            if seat.user is not user:
+                return
+            (seat.directory / "credential.json").unlink(missing_ok=True)
+            seat.client, seat.client_nodes = None, None
+            self._release(user["user_id"], seat.seat_id)
+            seat.user, seat.session_id, seat.decks = None, None, None
+        self.events.publish("seat", {**seat.view(), "reason": "REAUTH_REQUIRED"}, seat_id=seat.seat_id)
+
+    def _owner(self, user_id: str) -> dict:
+        profile = self._profiles_by_id.get(user_id)
+        if profile is None:
+            return {"user_id": user_id, "first_name": None, "last_name": None}
+        return {key: profile[key] for key in ("user_id", "first_name", "last_name")}
+
+    def list_decks(self, seat_id: str) -> tuple[int, dict]:
+        """``list_accessible_decks`` grouped as owned/shared; publishes ``decks`` on change."""
+
+        code, response, seat = self._signed_in_call(seat_id, "list_accessible_decks", {})
+        status = self._outcome(response)
+        if status != "OK":
+            body = {"status": "UNKNOWN_SEAT" if seat is None else status}
+            return code, body
+        result = response["result"]
+        decks = [{**{key: entry[key] for key in (
+            "deck_id", "name", "effective_access", "access_version", "deck_version")},
+            "owner": self._owner(str(entry["owner_user_id"]))} for entry in result["decks"]]
+        body = {
+            "status": "OK", "applied_index": result["applied_index"], "truncated": result["truncated"],
+            "owned": [deck for deck in decks if deck["effective_access"] == "OWNER"],
+            "shared": [deck for deck in decks if deck["effective_access"] != "OWNER"],
+        }
+        comparable = {key: value for key, value in body.items() if key != "applied_index"}
+        with seat.lock:
+            changed = seat.user is not None and (
+                seat.decks is None
+                or {k: v for k, v in seat.decks.items() if k != "applied_index"} != comparable
+            )
+            if changed:
+                seat.decks = body
+        if changed:
+            self.events.publish("decks", body, seat_id=seat_id)
+        return 200, body
+
+    def create_deck(self, seat_id: str, name: object) -> tuple[int, dict]:
+        """Publish a private v3 deck owned by the seat's account with one blank slide."""
+
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_DECK_NAME:
+            return 400, {"status": "INVALID_REQUEST"}
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        with seat.lock:
+            user, session_id = seat.user, seat.session_id
+        if user is None:
+            return 401, {"status": "NOT_SIGNED_IN"}
+        deck_id, slide_id = str(uuid4()), str(uuid4())
+        width, height = NEW_DECK_SIZE
+        presentation = {
+            "schema_version": 3,
+            "metadata": {"deck_id": deck_id, "name": name.strip(), "owner_session_id": session_id,
+                         "owner_user_id": user["user_id"], "width_px": width, "height_px": height},
+            "slides": [{"metadata": {"slide_id": slide_id, "background": NEW_SLIDE_BACKGROUND},
+                        "elements": []}],
+        }
+        code, response, _ = self._signed_in_call(seat_id, "publish_deck", {"presentation": presentation})
+        status = self._outcome(response)
+        if status != "PUBLISHED":
+            return code, {"status": status}
+        self.list_decks(seat_id)
+        return 200, {"status": "PUBLISHED", "deck": {"deck_id": deck_id, "name": name.strip()}}
 
     def _reserve(self, user_id: str, seat_id: str) -> bool:
         with self._accounts_lock:
@@ -448,6 +564,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                         return self._json(200, {"status": "OK", "seat": seat.view()})
                     if parts[3:] == ["events"]:
                         return self._events(seat)
+                    if parts[3:] == ["decks"]:
+                        return self._json(*gateway.list_decks(seat.seat_id))
                 return self._json(404, {"status": "NOT_FOUND"})
             except (BrokenPipeError, ConnectionResetError):
                 return None
@@ -457,13 +575,16 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
         def do_POST(self) -> None:  # noqa: N802
             parts = self._route()
             try:
-                if len(parts) != 4 or parts[:2] != ["api", "seats"] or parts[3] not in {"login", "logout"}:
+                if len(parts) != 4 or parts[:2] != ["api", "seats"] or parts[3] not in {
+                        "login", "logout", "decks"}:
                     return self._json(404, {"status": "NOT_FOUND"})
                 body = self._read_json()
                 if body is None:
                     return self._json(415, {"status": "UNSUPPORTED_MEDIA_TYPE"})
                 if parts[3] == "login":
                     code, result = gateway.login(parts[2], body.get("email"), body.get("password"))
+                elif parts[3] == "decks":
+                    code, result = gateway.create_deck(parts[2], body.get("name"))
                 else:
                     code, result = gateway.logout(parts[2])
                 return self._json(code, result)
@@ -485,6 +606,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                 self.close_connection = True
                 self._send_event({"type": "seat", "data": public(seat.view())})
                 self._send_event({"type": "cluster", "data": public(gateway.last_cluster())})
+                if seat.decks is not None:
+                    self._send_event({"type": "decks", "data": public(seat.decks)})
                 while not gateway._stop.is_set():
                     try:
                         event = subscriber.get(timeout=SSE_KEEPALIVE)

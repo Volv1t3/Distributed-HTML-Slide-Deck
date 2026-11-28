@@ -28,13 +28,41 @@ class FakeClient:
     instances: list["FakeClient"] = []
     login_script: list[dict] = []
     logout_script: list[dict] = []
+    call_script: list[dict] = []
+    # Fake committed deck state: deck_id -> {"name", "owner_user_id", "grants", ...}.
+    decks: dict[str, dict] = {}
 
     def __init__(self, client_dir, nodes, history_path):
         self.client_dir, self.nodes, self.history_path = Path(client_dir), nodes, Path(history_path)
         self.client_dir.mkdir(parents=True, exist_ok=True)
         self.logins: list[tuple[str, str]] = []
         self.logouts: list[str] = []
+        self.calls: list[tuple[str, str, dict]] = []
+        self.user_id: str | None = None
         FakeClient.instances.append(self)
+
+    def call(self, request_id, op, args, **kwargs):
+        self.calls.append((request_id, op, args))
+        if FakeClient.call_script:
+            return FakeClient.call_script.pop(0)
+        if op == "list_accessible_decks":
+            entries = []
+            for deck_id, deck in FakeClient.decks.items():
+                role = "OWNER" if deck["owner_user_id"] == self.user_id else deck["grants"].get(self.user_id)
+                if role:
+                    entries.append({"deck_id": deck_id, "name": deck["name"],
+                                    "owner_user_id": deck["owner_user_id"], "effective_access": role,
+                                    "access_version": len(deck["grants"]), "deck_version": 1})
+            entries.sort(key=lambda entry: (entry["name"], entry["deck_id"]))
+            return {"ok": True, "result": {"status": "OK", "applied_index": 9, "decks": entries,
+                                           "truncated": False, "access_token": SECRET_TOKEN}}
+        if op == "publish_deck":
+            metadata = args["presentation"]["metadata"]
+            FakeClient.decks[metadata["deck_id"]] = {"name": metadata["name"],
+                                                     "owner_user_id": metadata["owner_user_id"],
+                                                     "grants": {}}
+            return {"ok": True, "result": {"status": "PUBLISHED"}}
+        return {"ok": True, "result": {"status": "OK"}}
 
     def login(self, request_id, email, password):
         self.logins.append((request_id, email))
@@ -44,6 +72,7 @@ class FakeClient:
         if user_id is None:
             return {"ok": True, "result": {"status": "INVALID_CREDENTIALS"}}
         (self.client_dir / "credential.json").write_text("{}")
+        self.user_id = user_id
         return {"ok": True, "result": {
             "status": "AUTHENTICATED", "user_id": user_id, "client_id": "c",
             "access_token": SECRET_TOKEN, "credential_id": str(uuid4()), "credential_generation": 1,
@@ -66,6 +95,7 @@ def _status(role: str, term: int = 3) -> dict:
 class GatewayTestBase(unittest.TestCase):
     def setUp(self) -> None:
         FakeClient.instances, FakeClient.login_script, FakeClient.logout_script = [], [], []
+        FakeClient.call_script, FakeClient.decks = [], {}
         self.workspace = tempfile.TemporaryDirectory()
         root = Path(self.workspace.name)
         self.run_dir, self.state_dir = root / "run", root / "ui-state"
@@ -235,6 +265,85 @@ class SanitizerAndClusterTests(GatewayTestBase):
         self.assertEqual(subscriber.qsize(), 2)
 
 
+class DeckTests(GatewayTestBase):
+    def signed_in(self, seat_id: str, account: tuple[str, str]) -> FakeClient:
+        self.assertEqual(self.gateway.login(seat_id, account[0], "pw")[1]["status"], "AUTHENTICATED")
+        return self.gateway.seat(seat_id).client
+
+    def test_deck_operations_require_a_signed_in_seat(self) -> None:
+        self.assertEqual(self.gateway.list_decks("a"), (401, {"status": "NOT_SIGNED_IN"}))
+        self.assertEqual(self.gateway.create_deck("a", "Deck"), (401, {"status": "NOT_SIGNED_IN"}))
+        self.assertEqual(self.gateway.list_decks("z"), (404, {"status": "UNKNOWN_SEAT"}))
+
+    def test_create_deck_publishes_a_private_v3_deck_owned_by_the_seat(self) -> None:
+        client = self.signed_in("a", SOFIA)
+        code, body = self.gateway.create_deck("a", "  Quarterly review ")
+        self.assertEqual((code, body["status"], body["deck"]["name"]), (200, "PUBLISHED", "Quarterly review"))
+        _, op, args = next(call for call in client.calls if call[1] == "publish_deck")
+        presentation = args["presentation"]
+        self.assertEqual(set(args), {"presentation"})
+        self.assertEqual(presentation["schema_version"], 3)
+        metadata = presentation["metadata"]
+        self.assertEqual(metadata["owner_user_id"], SOFIA[1])
+        self.assertEqual(metadata["owner_session_id"], self.gateway.seat("a").session_id)
+        self.assertEqual((metadata["width_px"], metadata["height_px"]), (1280, 720))
+        self.assertEqual(len(presentation["slides"]), 1)
+        self.assertEqual(presentation["slides"][0]["elements"], [])
+
+    def test_create_deck_validates_the_name(self) -> None:
+        self.signed_in("a", SOFIA)
+        for name in (None, "", "   ", "x" * 121, 5):
+            self.assertEqual(self.gateway.create_deck("a", name)[0], 400, name)
+
+    def test_list_groups_owned_and_shared_with_owner_names_and_no_secrets(self) -> None:
+        self.signed_in("a", SOFIA)
+        self.signed_in("b", SANTIAGO)
+        self.gateway.create_deck("a", "Mine")
+        deck_id = next(iter(FakeClient.decks))
+        FakeClient.decks[deck_id]["grants"][SANTIAGO[1]] = "EDIT"
+        code, sofia = self.gateway.list_decks("a")
+        self.assertEqual((code, sofia["status"]), (200, "OK"))
+        self.assertEqual([deck["name"] for deck in sofia["owned"]], ["Mine"])
+        self.assertEqual(sofia["shared"], [])
+        _, santiago = self.gateway.list_decks("b")
+        self.assertEqual(santiago["owned"], [])
+        [shared] = santiago["shared"]
+        self.assertEqual((shared["deck_id"], shared["effective_access"]), (deck_id, "EDIT"))
+        self.assertEqual(shared["owner"], {"user_id": SOFIA[1], "first_name": "Sofia", "last_name": "Vega"})
+        self.assertNotIn("access_token", json.dumps(santiago))
+
+    def test_decks_events_are_published_only_when_the_list_changes(self) -> None:
+        self.signed_in("a", SOFIA)
+        time.sleep(0.2)  # let the post-login refresh finish
+        subscriber = self.gateway.events.subscribe("a")
+        self.gateway.list_decks("a")
+        self.assertTrue(subscriber.empty(), "an unchanged list emits nothing")
+        self.gateway.create_deck("a", "New")
+        event = subscriber.get_nowait()
+        self.assertEqual(event["type"], "decks")
+        self.assertEqual([deck["name"] for deck in event["data"]["owned"]], ["New"])
+        self.gateway.list_decks("a")
+        self.assertTrue(subscriber.empty())
+
+    def test_a_rejected_bearer_signs_the_seat_out(self) -> None:
+        self.signed_in("a", SOFIA)
+        time.sleep(0.2)
+        subscriber = self.gateway.events.subscribe("a")
+        FakeClient.call_script = [{"ok": False, "error": "REAUTH_REQUIRED"}]
+        self.assertEqual(self.gateway.list_decks("a"), (200, {"status": "REAUTH_REQUIRED"}))
+        self.assertFalse(self.gateway.seat("a").view()["signed_in"])
+        event = subscriber.get_nowait()
+        self.assertEqual((event["type"], event["data"]["reason"]), ("seat", "REAUTH_REQUIRED"))
+        self.assertFalse((self.state_dir / "a" / "credential.json").exists())
+        # The account is free again for any seat.
+        self.assertEqual(self.gateway.login("b", SOFIA[0], "pw")[1]["status"], "AUTHENTICATED")
+
+    def test_list_failures_are_typed(self) -> None:
+        self.signed_in("a", SOFIA)
+        FakeClient.call_script = [{"ok": False, "error": "ConnectionRefusedError"}] * 1000
+        self.assertEqual(self.gateway.list_decks("a"), (200, {"status": "CLUSTER_UNREACHABLE"}))
+
+
 class HttpTests(GatewayTestBase):
     def setUp(self) -> None:
         super().setUp()
@@ -291,6 +400,15 @@ class HttpTests(GatewayTestBase):
         FakeClient.logout_script = [{"ok": False, "error": "NO_LEADER"}] * 1000
         code, text = self.request("POST", "/api/seats/a/logout", {})
         self.assertEqual((code, json.loads(text)["revoke_status"]), (200, "NO_LEADER"))
+
+    def test_deck_endpoints(self) -> None:
+        self.assertEqual(self.request("GET", "/api/seats/a/decks")[0], 401)
+        self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})
+        code, text = self.request("POST", "/api/seats/a/decks", {"name": "Over HTTP"})
+        self.assertEqual((code, json.loads(text)["status"]), (200, "PUBLISHED"))
+        code, text = self.request("GET", "/api/seats/a/decks")
+        self.assertEqual([deck["name"] for deck in json.loads(text)["owned"]], ["Over HTTP"])
+        self.assertEqual(self.request("POST", "/api/seats/a/decks", {"name": ""})[0], 400)
 
     def test_cluster_endpoint(self) -> None:
         code, text = self.request("GET", "/api/cluster")

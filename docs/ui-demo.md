@@ -1,6 +1,18 @@
 # Stage G web UI demonstration
 
-This guide is completed by issue #73. It currently records the demo accounts.
+This guide is completed by issue #73. It currently records how to run the UI
+and the demo accounts.
+
+## Running the UI
+
+```sh
+python3 cluster.py up --local            # three replicas
+(cd ui && npm install && npm run build)  # once, and after UI changes
+python3 ui_gateway.py --chaos            # http://127.0.0.1:8080
+```
+
+For UI development, run `npm run dev` in `ui/` while the gateway runs; Vite
+proxies `/api` to it.
 
 ## Demo accounts
 
