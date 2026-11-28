@@ -27,6 +27,7 @@ export const api = {
   logout: (seat: SeatId) => send("POST", `/api/seats/${seat}/logout`, {}),
   decks: (seat: SeatId) => send("GET", `/api/seats/${seat}/decks`) as Promise<GatewayResult & Partial<DeckList>>,
   createDeck: (seat: SeatId, name: string) => send("POST", `/api/seats/${seat}/decks`, { name }),
+  online: (seat: SeatId, online: boolean) => send("POST", `/api/seats/${seat}/${online ? "online" : "offline"}`, {}),
   watch: (seat: SeatId, deckId: string | null, slideId: string | null = null) =>
     send("POST", `/api/seats/${seat}/watch`, { deck_id: deckId, slide_id: slideId }),
   journal: (seat: SeatId, deck: string) => send("GET", `/api/seats/${seat}/decks/${deck}/journal`),

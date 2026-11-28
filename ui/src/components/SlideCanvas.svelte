@@ -3,10 +3,11 @@
   import {
     dashArray, elementBox, fontFamily, isText, polygonPoints, shapeTransform, textDecoration, textLayout, viewBox,
   } from "../lib/geometry";
+  import type { PendingKind } from "../lib/pending";
   import type { LockView, ShapeConfig, Slide, SlideElement } from "../lib/types";
 
   let {
-    widthPx, heightPx, slide, locks, editable = false, selectedId = null, pending = new Set<string>(),
+    widthPx, heightPx, slide, locks, editable = false, selectedId = null, pending = new Map(),
     onSelect = () => {}, onMove = () => {},
   }: {
     widthPx: number;
@@ -15,8 +16,8 @@
     locks: Record<string, LockView>;
     editable?: boolean;
     selectedId?: string | null;
-    /** Elements with unsent journaled changes. */
-    pending?: Set<string>;
+    /** Elements with unsent journaled changes, drawn over committed state. */
+    pending?: Map<string, PendingKind>;
     onSelect?: (elementId: string | null) => void;
     /** A finished drag, in centipixels. */
     onMove?: (elementId: string, dx: number, dy: number) => void;
@@ -42,6 +43,7 @@
   function pointerDown(event: PointerEvent, element: SlideElement): void {
     if (!editable) return;
     event.stopPropagation();
+    if (pending.get(element.element_id) === "create") return; // not in the cluster yet: nothing to lock
     if (element.element_id !== selectedId) {
       onSelect(element.element_id);
       return;
@@ -116,6 +118,7 @@
       class:grab={editable && element.element_id === selectedId}
       class:blocked={editable && lockedByOther}
       class:pending={pending.has(element.element_id)}
+      class:pending-delete={pending.get(element.element_id) === "delete"}
       transform={offset(element.element_id)}
       {...interactive(element, lockedByOther ? lockLabel(lock) : null)}
       onpointerdown={(event) => pointerDown(event, element)}
@@ -177,6 +180,23 @@
         </g>
       {/if}
 
+      {#if pending.has(element.element_id)}
+        <g class="pending-mark" transform={isText(element) ? undefined : shapeTransform(element.configuration as ShapeConfig)}>
+          <rect
+            x={box.x - unit * 2}
+            y={box.y - unit * 2}
+            width={box.width + unit * 4}
+            height={box.height + unit * 4}
+            fill="none"
+            stroke-width={unit * 0.5}
+            stroke-dasharray={`${unit} ${unit}`}
+          />
+          <text x={box.x - unit * 2} y={box.y + box.height + unit * 5.5} font-size={unit * 3}>
+            {pending.get(element.element_id) === "delete" ? "Delete not sent" : "Not sent"}
+          </text>
+        </g>
+      {/if}
+
       {#if lock}
         {@const tone = lock.holder ? accountTone(lock.holder.email) : "neutral"}
         <g
@@ -214,7 +234,10 @@
   .editable .element.blocked { cursor: not-allowed; }
   .element:focus-visible { outline: none; }
   .element:focus-visible > :first-child { filter: drop-shadow(0 0 60px var(--ink)); }
-  .element.pending { opacity: 0.6; }
+  .element.pending-delete > :first-child { opacity: 0.3; }
+  .pending-mark { pointer-events: none; }
+  .pending-mark rect { stroke: var(--graphite); }
+  .pending-mark text { fill: var(--graphite); font-family: var(--mono); }
   .lock { pointer-events: none; }
   .lock rect { stroke: var(--tone); }
   .lock text {

@@ -529,7 +529,7 @@ class WatchTests(GatewayTestBase):
     def test_first_cycle_sends_deck_slide_and_locks_then_only_changes(self) -> None:
         self.watch()
         types = [event["type"] for event in self.drain()]
-        self.assertEqual(types, ["deck", "slide", "locks"])
+        self.assertEqual(types, ["journal", "deck", "slide", "locks"])
         self.gateway.refresh_watch("a")
         self.assertEqual(self.drain(), [], "an unchanged deck emits nothing despite a new applied_index")
 
@@ -644,7 +644,9 @@ RECT = {"x": 1000, "y": 1000, "width": 4000, "height": 2000, "scale_basis_points
         "border_style": "solid", "border_thickness": 100}
 
 
-class EditingTests(GatewayTestBase):
+class EditingFixture(GatewayTestBase):
+    """Sofia owns a deck shared with Santiago as EDIT; seat a has it open. No tests of its own."""
+
     def setUp(self) -> None:
         super().setUp()
         self.gateway.login("a", SOFIA[0], "pw")
@@ -678,6 +680,9 @@ class EditingTests(GatewayTestBase):
     def calls(self, seat: str, op: str) -> list[tuple[str, str, dict]]:
         return [call for call in self.gateway.seat(seat).client.calls if call[1] == op]
 
+
+
+class EditingTests(EditingFixture):
     def test_edits_need_an_open_deck_and_a_signed_in_seat(self) -> None:
         self.assertEqual(self.gateway.create_element("b", self.deck_id, self.slide_id,
                                                      {"kind": "rectangle", "configuration": RECT})[1]["status"],
@@ -798,9 +803,78 @@ class EditingTests(GatewayTestBase):
         self.create()
         self.gateway.logout("a")
         self.gateway.login("a", SOFIA[0], "pw")
+        self.drain_types()
         self.open("a")
+        self.assertIn("journal", self.drain_types(), "opening a deck sends its journal straight away")
+        self.assertEqual(self.gateway.seat("a").snapshots["journal"]["intentions"][0]["operation"],
+                         "create_element")
         intentions = self.gateway.journal_state("a", self.deck_id)[1]["intentions"]
         self.assertEqual([i["operation"] for i in intentions], ["create_element"])
+
+
+class OfflineTests(EditingFixture):
+    """Spec decision 18: offline journals edits and sends nothing; online sends them in order."""
+
+    def all_calls(self, seat: str) -> list[str]:
+        return [op for _, op, _ in self.gateway.seat(seat).client.calls]
+
+    def test_offline_sends_nothing_but_still_journals(self) -> None:
+        code, body = self.gateway.set_online("a", False)
+        self.assertEqual((code, body["status"], body["seat"]["online"]), (200, "OFFLINE", False))
+        before = len(self.all_calls("a"))
+        _, created = self.gateway.create_element("a", self.deck_id, self.slide_id,
+                                                 {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual(created["status"], "PENDING_SYNC")
+        self.gateway.refresh_watch("a")
+        self.gateway.synchronize_journals("a")
+        self.gateway.renew_held_locks("a")
+        time.sleep(0.2)
+        self.assertEqual(self.all_calls("a")[before:], [], "no reads, sends or renewals while offline")
+        journal = self.gateway.journal_state("a", self.deck_id)[1]
+        [pending] = journal["intentions"]
+        self.assertEqual(pending["element"]["kind"], "rectangle", "the overlay can draw the unsent element")
+        self.assertEqual(journal["speculative"]["pending_element_creations"][0]["element_id"],
+                         pending["element_id"])
+
+    def test_going_online_sends_queued_intentions_in_order_with_original_ids(self) -> None:
+        self.gateway.set_online("a", False)
+        ids = []
+        for x in (1000, 2000, 3000):
+            _, body = self.gateway.create_element("a", self.deck_id, self.slide_id,
+                                                  {"kind": "rectangle", "configuration": {**RECT, "x": x}})
+            ids.append(body["intention"]["request_id"])
+        self.assertEqual(self.calls("a", "create_element"), [])
+        self.gateway.set_online("a", True)
+        time.sleep(0.4)  # the resume thread
+        self.assertEqual([request_id for request_id, _, _ in self.calls("a", "create_element")], ids)
+        lifecycles = [i["lifecycle"] for i in self.gateway.journal_state("a", self.deck_id)[1]["intentions"]]
+        self.assertEqual(lifecycles, ["COMMITTED"] * 3)
+
+    def test_an_offline_edit_whose_lock_expired_comes_back_stale(self) -> None:
+        element_id = self.create()["intention"]["element_id"]
+        self.gateway.refresh_watch("a")
+        self.gateway.set_online("a", False)
+        _, body = self.gateway.update_element("a", self.deck_id, element_id, {
+            "patch": {"x": 5000}, "fencing_token": 1, "expected_version": 1})
+        self.assertEqual(body["status"], "PENDING_SYNC")
+        self.assertEqual(body["intention"]["patch"], {"x": 5000})
+        self.deck["locks"].pop(element_id)  # expired on the server while offline
+        self.gateway.set_online("a", True)
+        time.sleep(0.4)
+        last = self.gateway.journal_state("a", self.deck_id)[1]["intentions"][-1]
+        self.assertEqual((last["status"], last["lifecycle"]), ("STALE_TOKEN", "REJECTED_FINAL"))
+
+    def test_switch_events_validation_and_sign_in_resets_online(self) -> None:
+        self.gateway.set_online("a", False)
+        seat_events = [e for e in iter(lambda: None if self.events.empty() else self.events.get_nowait(), None)
+                       if e["type"] == "seat"]
+        self.assertFalse(seat_events[-1]["data"]["online"])
+        self.assertEqual(self.gateway.set_online("z", True)[0], 404)
+        self.gateway.logout("b")
+        self.assertEqual(self.gateway.set_online("b", False)[0], 401)
+        self.gateway.logout("a")
+        self.gateway.login("a", SOFIA[0], "pw")
+        self.assertTrue(self.gateway.seat("a").online)
 
 
 class HttpTests(GatewayTestBase):
@@ -897,6 +971,8 @@ class HttpTests(GatewayTestBase):
                              ("PATCH", ["decks", deck, "elements", element]),
                              ("DELETE", ["decks", deck, "elements", element])):
             self.assertIsNotNone(_mutation_route(method, rest), (method, rest))
+        self.assertIsNotNone(_mutation_route("POST", ["online"]))
+        self.assertIsNotNone(_mutation_route("POST", ["offline"]))
         self.assertIsNone(_mutation_route("GET", ["decks", deck, "settings"]))
         self.assertIsNone(_mutation_route("DELETE", ["decks"]))
         self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})

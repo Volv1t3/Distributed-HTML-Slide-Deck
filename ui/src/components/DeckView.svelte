@@ -1,8 +1,10 @@
 <script lang="ts">
   import { controlsFor, ROLE_LABEL } from "../lib/roles";
-  import { currentSlideId, ownerName, pendingCount, selectedElement } from "../lib/seatState";
+  import { overlayElements } from "../lib/pending";
+  import { currentSlideId, ownerName, pendingCount } from "../lib/seatState";
   import type { SeatSession } from "../lib/session.svelte";
   import EditToolbar from "./EditToolbar.svelte";
+  import JournalPanel from "./JournalPanel.svelte";
   import PropertyPanel from "./PropertyPanel.svelte";
   import RoleBadge from "./RoleBadge.svelte";
   import SettingsPanel from "./SettingsPanel.svelte";
@@ -16,16 +18,20 @@
   const controls = $derived(controlsFor(deck?.effective_access));
   const slide = $derived(state.slide);
   const lockCount = $derived(Object.keys(state.locks?.locks ?? {}).length);
-  const selected = $derived(selectedElement(state));
   const pending = $derived(pendingCount(state));
-  const pendingElements = $derived(new Set(
-    (state.journal?.intentions ?? [])
-      .filter((i) => (i.lifecycle === "PENDING_SYNC" || i.lifecycle === "IN_FLIGHT") && i.element_id)
-      .map((i) => i.element_id as string),
+  // Committed elements with this seat's unsent edits applied (offline or queued).
+  const overlay = $derived(overlayElements(slide?.slide?.elements ?? [], slide?.slide_id ?? null, state.journal));
+  const shownSlide = $derived(slide?.slide ? { ...slide.slide, elements: overlay.map((item) => item.element) } : null);
+  const pendingKinds = $derived(new Map(
+    overlay.filter((item) => item.pending).map((item) => [item.element.element_id, item.pending!] as const),
   ));
+  // The panel shows the selected element as this seat will see it once its queue is sent;
+  // its version stays the committed one, which saves chain from.
+  const selected = $derived(overlay.find((item) => item.element.element_id === state.selectedElementId)?.element ?? null);
 
   function moved(elementId: string, dx: number, dy: number): void {
-    const element = state.slide?.slide?.elements.find((candidate) => candidate.element_id === elementId);
+    // Start from the position the seat shows, including its own unsent moves.
+    const element = overlay.find((item) => item.element.element_id === elementId)?.element;
     if (!element) return;
     void session.updateSelected({ x: element.configuration.x + dx, y: element.configuration.y + dy });
   }
@@ -70,15 +76,15 @@
       <p class="edit-message" class:failed={!session.editMessage.ok} role="status">{session.editMessage.text}</p>
     {/if}
 
-    {#if slide?.slide}
+    {#if slide?.slide && shownSlide}
       <SlideCanvas
         widthPx={deck.width_px}
         heightPx={deck.height_px}
-        slide={slide.slide}
+        slide={shownSlide}
         locks={state.locks?.locks ?? {}}
         editable={controls.canEdit}
         selectedId={state.selectedElementId}
-        pending={pendingElements}
+        pending={pendingKinds}
         onSelect={(id) => (id === null ? session.deselect() : session.select(id))}
         onMove={moved}
       />
@@ -92,6 +98,7 @@
         <p class="placeholder">Select an element to edit it. Selecting takes its lock, so others see it's yours.</p>
       {/if}
       {#if controls.canEdit}<SettingsPanel {session} />{/if}
+      <JournalPanel {session} />
     {:else if deck.slide_ids.length === 0}
       <p class="placeholder">This deck has no slides.</p>
     {:else}

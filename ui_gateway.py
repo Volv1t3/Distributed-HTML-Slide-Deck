@@ -226,7 +226,8 @@ class Seat:
         self.watch, self.snapshots = None, {}
 
     def view(self) -> dict:
-        return {"seat_id": self.seat_id, "signed_in": self.user is not None, "user": self.user}
+        return {"seat_id": self.seat_id, "signed_in": self.user is not None, "user": self.user,
+                "online": self.online}
 
 
 class Gateway:
@@ -298,7 +299,7 @@ class Gateway:
         """Refresh each watched, signed-in seat's deck list (ADR-021 listing)."""
         while not self._stop.is_set():
             for seat in self.seats.values():
-                if seat.user is not None and self.events.subscriber_count(seat.seat_id):
+                if seat.user is not None and seat.online and self.events.subscriber_count(seat.seat_id):
                     try:
                         self.list_decks(seat.seat_id)
                     except Exception:  # one seat's failure must not stop the poller
@@ -415,6 +416,7 @@ class Gateway:
                 profile = signed_in
                 seat.user, seat.session_id = dict(signed_in), str(uuid4())
                 seat.reset_session()
+                seat.online = True
             finally:
                 if seat.user is None and profile is not None:
                     self._release(profile["user_id"], seat_id)
@@ -547,6 +549,33 @@ class Gateway:
         self.list_decks(seat_id)
         return 200, {"status": "PUBLISHED", "deck": {"deck_id": deck_id, "name": name.strip()}}
 
+    # -- offline switch (spec decision 18) -------------------------------------
+
+    def set_online(self, seat_id: str, online: bool) -> tuple[int, dict]:
+        """Offline: no sends, reads or renewals for this seat; edits still journal.
+
+        Going online resumes polling and synchronizes every journal in enqueue
+        order under the intentions' original request IDs.
+        """
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        with seat.lock:
+            if seat.user is None:
+                return 401, {"status": "NOT_SIGNED_IN"}
+            changed = seat.online != online
+            seat.online = online
+        if changed:
+            self.events.publish("seat", seat.view(), seat_id=seat_id)
+            if online:
+                threading.Thread(target=self._resume, args=(seat_id,), daemon=True).start()
+        return 200, {"status": "ONLINE" if online else "OFFLINE", "seat": seat.view()}
+
+    def _resume(self, seat_id: str) -> None:
+        self.synchronize_journals(seat_id)
+        self.refresh_watch(seat_id)
+        self.list_decks(seat_id)
+
     # -- watched deck: live content --------------------------------------------
 
     def set_watch(self, seat_id: str, deck_id: object, slide_id: object = None) -> tuple[int, dict]:
@@ -575,6 +604,10 @@ class Gateway:
                     seat.snapshots.pop("locks", None)
             watch = seat.watch
         if watch is not None:
+            # Load this account's journal for the deck so its history and queue show at once.
+            with seat.edit_lock:
+                journal = self._journal(seat, deck)
+            self._publish_journal(seat, deck, journal)
             threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
         return 200, {"status": "OK", "watch": watch}
 
@@ -604,8 +637,8 @@ class Gateway:
         """One polling cycle: preview, the viewed slide, then lock status of its elements."""
 
         seat = self.seats.get(seat_id)
-        if seat is None:
-            return
+        if seat is None or not seat.online:
+            return  # offline: no protected reads; keep showing the last committed state
         with seat.lock:
             watch = dict(seat.watch) if seat.watch is not None else None
             previous_deck = seat.snapshots.get("deck")
@@ -738,6 +771,8 @@ class Gateway:
             "gate": {key: journal.outbox.gate[key] for key in (
                 "suspended", "requires_explicit_reconciliation", "last_observed_access")},
             "intentions": [_intention_summary(intention) for intention in intentions],
+            # The outbox's own local-only view of what is not yet committed.
+            "speculative": journal.outbox.speculative_projection,
         }
 
     def _publish_journal(self, seat: Seat, deck_id: str, journal: JournaledClient) -> None:
@@ -861,8 +896,8 @@ class Gateway:
         """One renewal pass. Renewal is lock maintenance, not a journaled edit."""
 
         seat = self.seats.get(seat_id)
-        if seat is None:
-            return
+        if seat is None or not seat.online:
+            return  # offline: locks are left to expire; a later edit reports STALE_TOKEN
         with seat.lock:
             held = dict(seat.held_locks)
             session_id = seat.session_id
@@ -1003,13 +1038,22 @@ class _JournalTransport:
 
 def _intention_summary(intention: Intention) -> dict:
     arguments = intention.arguments
-    return {
+    summary = {
         "request_id": intention.request_id, "operation": intention.operation,
         "lifecycle": intention.lifecycle.value, "status": (intention.result or {}).get("status"),
         "reason": intention.reason,
         "element_id": arguments.get("element_id") or (arguments.get("element") or {}).get("element_id"),
         "slide_id": arguments.get("slide_id"),
+        # The element version a committed edit produced, ahead of the next slide read.
+        "element_version": ((intention.result or {}).get("value") or {}).get("element_version"),
     }
+    # What an unsent edit would change, so the UI can draw it over committed state.
+    if intention.operation == "create_element":
+        summary["element"] = arguments.get("element")
+    elif intention.operation == "update_element":
+        summary["patch"] = arguments.get("patch")
+        summary["expected_version"] = arguments.get("expected_version")
+    return summary
 
 
 def _first_error(error: Exception) -> str:
@@ -1038,6 +1082,10 @@ def _mutation_route(method: str, rest: list[str]) -> Route | None:
             return lambda g, seat, b: g.login(seat, b.get("email"), b.get("password"))
         case ("POST", ["logout"]):
             return lambda g, seat, b: g.logout(seat)
+        case ("POST", ["online"]):
+            return lambda g, seat, b: g.set_online(seat, True)
+        case ("POST", ["offline"]):
+            return lambda g, seat, b: g.set_online(seat, False)
         case ("POST", ["watch"]):
             return lambda g, seat, b: g.set_watch(seat, b.get("deck_id"), b.get("slide_id"))
         case ("POST", ["decks"]):

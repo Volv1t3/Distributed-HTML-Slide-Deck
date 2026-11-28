@@ -18,6 +18,8 @@ export interface SeatView {
   user: UserProfile | null;
   /** Present on a `seat` event when the cluster stopped accepting the session. */
   reason?: string;
+  /** False while the seat is offline: edits journal locally and nothing is sent. */
+  online?: boolean;
 }
 
 export interface Replica {
@@ -179,12 +181,21 @@ export interface IntentionSummary {
   reason: string | null;
   element_id: string | null;
   slide_id: string | null;
+  /** The element version this intention's committed result produced, if any. */
+  element_version?: number | null;
+  /** For an unsent create_element: the element it would add. */
+  element?: SlideElement;
+  /** For an unsent update_element: the fields it would change. */
+  patch?: Record<string, unknown>;
+  expected_version?: number;
 }
 
 export interface JournalView {
   deck_id: string;
   gate: { suspended: boolean; requires_explicit_reconciliation: boolean; last_observed_access: string };
   intentions: IntentionSummary[];
+  /** The outbox's local-only view of what is not yet committed. */
+  speculative?: { pending_element_creations: { element_id: string; slide_id: string }[]; pending_slide_deletions: string[] };
 }
 
 /** The gateway's answer to an edit: the journaled intention and, once sent, the cluster's result. */

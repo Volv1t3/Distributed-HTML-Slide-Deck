@@ -47,6 +47,15 @@
         <a class="popout" href={`#/seat/${session.id}`} target="_blank" rel="noopener">Open in its own window</a>
       {/if}
       {#if seat.user}
+        <button
+          class="switch"
+          class:offline={!session.online}
+          type="button"
+          aria-pressed={!session.online}
+          onclick={() => session.setOnline(!session.online)}
+        >
+          <span class="dot" aria-hidden="true"></span>{session.online ? "Online" : "Offline"}
+        </button>
         <button class="button quiet" type="button" onclick={signOut} disabled={signingOut}>
           {signingOut ? "Signing out…" : "Sign out"}
         </button>
@@ -54,6 +63,12 @@
     </div>
   </header>
   {#if error}<p class="error pad" role="alert">{error}</p>{/if}
+  {#if seat.user && !session.online}
+    <p class="offline-banner" role="status">
+      Offline. Edits are kept in this seat's journal and sent, in order, when you go online. Elements you were
+      already editing stay editable; new selections wait for the cluster.
+    </p>
+  {/if}
 
   <div class="pane-body">
     {#if !seat.signed_in}
@@ -91,6 +106,27 @@
   .email { font-size: 0.8rem; color: var(--graphite); }
   .actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 0.75rem; }
   .popout { font-size: 0.85rem; color: var(--graphite); }
+  .switch {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    padding: 0.45rem 0.8rem;
+    border: 1.5px solid var(--ink);
+    border-radius: 999px;
+    background: var(--surface);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .switch .dot { width: 0.6rem; height: 0.6rem; border-radius: 50%; background: var(--tone); }
+  .switch.offline { border-style: dashed; color: var(--graphite); }
+  .switch.offline .dot { background: transparent; border: 1.5px solid var(--graphite); }
+  .offline-banner {
+    margin: 0;
+    padding: 0.6rem 1.25rem;
+    background: repeating-linear-gradient(-45deg, var(--surface) 0 8px, #e3e8ed 8px 9px);
+    border-bottom: 1.5px dashed var(--graphite);
+    font-size: 0.88rem;
+  }
   .pad { padding: 0.75rem 1.25rem 0; }
   .pane-body {
     display: grid;

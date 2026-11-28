@@ -1,5 +1,6 @@
 import { api, editApi, eventsUrl } from "./api";
-import { describeEdit } from "./messages";
+import { describeEdit, describeStatus } from "./messages";
+import { expectedVersion } from "./pending";
 import {
   applySeatEvent, currentSlideId, initialSeatState, openDeckState, selectedElement, selectElementState,
   selectSlideState, type SeatState,
@@ -88,14 +89,30 @@ export class SeatSession {
     this.busy = true;
     const result = await action;
     this.busy = false;
-    const ok = SUCCESS.has(result.status);
-    this.editMessage = ok && quietSuccess ? null : { text: ok ? "Saved." : describeEdit(result), ok };
+    const queued = result.status === "PENDING_SYNC" && !this.online;
+    const ok = SUCCESS.has(result.status) || queued;
+    const text = queued ? "Saved in this seat's journal. It will be sent when you go online." : ok ? "Saved." : describeEdit(result);
+    this.editMessage = ok && quietSuccess && !queued ? null : { text, ok };
     return result;
   }
 
   #myToken(elementId: string): number | null {
     const lock = this.state.locks?.locks[elementId];
     return lock?.mine ? lock.fencing_token : null;
+  }
+
+  /** Offline: edits journal in the gateway and nothing reaches the cluster until online. */
+  async setOnline(online: boolean): Promise<void> {
+    const result = await api.online(this.id, online);
+    if (result.status === "ONLINE" || result.status === "OFFLINE") {
+      this.applySeat(result.seat as SeatView);
+      this.editMessage = online ? { text: "Back online. Queued edits are being sent in order.", ok: true } : null;
+    }
+    else this.editMessage = { text: describeStatus(result.status), ok: false };
+  }
+
+  get online(): boolean {
+    return this.state.seat.online !== false;
   }
 
   /** Take the element's lock; editing starts only once the cluster grants it. */
@@ -138,7 +155,8 @@ export class SeatSession {
       this.editMessage = { text: describeEdit({ status: "STALE_TOKEN" }), ok: false };
       return;
     }
-    await this.#run(edits.update(element.element_id, patch, token, element.version));
+    const expected = expectedVersion(element.element_id, element.version, this.state.journal);
+    await this.#run(edits.update(element.element_id, patch, token, expected));
   }
 
   async deleteSelected(): Promise<void> {
@@ -146,7 +164,8 @@ export class SeatSession {
     const element = selectedElement(this.state);
     const token = element ? this.#myToken(element.element_id) : null;
     if (!edits || !element || token === null) return;
-    const result = await this.#run(edits.remove(element.element_id, token, element.version));
+    const expected = expectedVersion(element.element_id, element.version, this.state.journal);
+    const result = await this.#run(edits.remove(element.element_id, token, expected));
     if (result.status === "DELETED") this.state = selectElementState(this.state, null);
   }
 
