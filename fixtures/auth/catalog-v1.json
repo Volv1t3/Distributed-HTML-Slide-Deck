@@ -42,6 +42,20 @@
         "salt_hex": "ffeeddccbbaa99887766554433221100",
         "hash_hex": "2e80526c56a60f582e0cfe12073b6132d84171d75a49749b6282a8ee9a0e115c"
       }
+    },
+    {
+      "profile": {
+        "user_id": "44444444-4444-4444-8444-444444444444",
+        "first_name": "Santiago",
+        "last_name": "Ortega",
+        "email": "santiago@example.test"
+      },
+      "verifier": {
+        "algorithm": "pbkdf2-hmac-sha256",
+        "iterations": 600000,
+        "salt_hex": "3232e6daae325391a6c05cc09733e073",
+        "hash_hex": "ec63343ee259afdd1159b559dfd1e18c6791a2dc616fc1fc7c61f89f44b2bc1c"
+      }
     }
   ]
 }
