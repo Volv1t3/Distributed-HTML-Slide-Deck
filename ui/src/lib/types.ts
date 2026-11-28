@@ -61,10 +61,122 @@ export interface DeckList {
   shared: DeckSummary[];
 }
 
+// ---- Deck content (all lengths in centipixels; ADR-005, Stage B spec) ----
+
+export type TextKind = "heading" | "subtitle" | "text_box";
+export type ShapeKind =
+  | "rectangle" | "square" | "circle" | "triangle" | "regular_polygon" | "irregular_polygon";
+export type ElementKind = TextKind | ShapeKind;
+
+export interface TextConfig {
+  content: string;
+  font_families: string[];
+  generic_fallback: "sans-serif" | "serif" | "monospace";
+  font_size: number;
+  color: string;
+  x: number;
+  y: number;
+  z_index?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strikethrough?: boolean;
+  align?: "left" | "center" | "right" | "justify";
+  line_spacing?: number;
+  indentation?: number;
+}
+
+export interface ShapeConfig {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_basis_points: number;
+  rotation_centidegrees: number;
+  fill: string;
+  border_color: string;
+  border_style: "solid" | "dashed" | "dotted";
+  border_thickness: number;
+  z_index?: number;
+  sides?: number | null;
+  vertices?: [number, number][] | null;
+}
+
+export type SlideElement =
+  | { element_id: string; kind: TextKind; version: number; creation_sequence?: number; configuration: TextConfig }
+  | { element_id: string; kind: ShapeKind; version: number; creation_sequence?: number; configuration: ShapeConfig };
+
+export interface Slide {
+  metadata: { slide_id: string; background: string; ordinal?: number };
+  elements: SlideElement[];
+}
+
+export interface DeckView {
+  deck_id: string;
+  name: string;
+  width_px: number;
+  height_px: number;
+  owner: DeckOwner;
+  slide_ids: string[];
+  deck_version: number;
+  deck_settings_version: number;
+  effective_access: Role;
+  access_version: number;
+  applied_index: number;
+}
+
+export interface SlideEvent {
+  deck_id: string;
+  slide_id: string | null;
+  slide: Slide | null;
+  deck_version: number;
+  applied_index: number;
+}
+
+export interface LockHolder {
+  seat_id: SeatId;
+  user_id: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+}
+
+export interface LockView {
+  /** Null when the lock belongs to a session outside this gateway. */
+  holder: LockHolder | null;
+  mine: boolean;
+  fencing_token: number;
+  lease_epoch: number;
+}
+
+export interface LocksEvent {
+  deck_id: string;
+  slide_id: string | null;
+  locks: Record<string, LockView>;
+  applied_index: number;
+}
+
+export interface AccessEvent {
+  deck_id: string;
+  effective_access: Role;
+  previous_access: Role;
+  access_version: number;
+}
+
+export interface DeniedEvent {
+  deck_id: string;
+  status: string;
+}
+
 export type GatewayEvent =
   | { type: "seat"; data: SeatView }
   | { type: "cluster"; data: ClusterView }
-  | { type: "decks"; data: DeckList };
+  | { type: "decks"; data: DeckList }
+  | { type: "deck"; data: DeckView }
+  | { type: "slide"; data: SlideEvent }
+  | { type: "locks"; data: LocksEvent }
+  | { type: "access"; data: AccessEvent }
+  | { type: "denied"; data: DeniedEvent };
 
 /** Any gateway JSON response: a status plus operation-specific fields. */
 export interface GatewayResult {

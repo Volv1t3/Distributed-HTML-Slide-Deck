@@ -2,18 +2,16 @@
   import { api } from "../lib/api";
   import { accountTone } from "../lib/accounts";
   import { describeStatus } from "../lib/messages";
-  import { openDeck, ownerName } from "../lib/seatState";
   import type { SeatSession } from "../lib/session.svelte";
   import type { SeatView } from "../lib/types";
   import DeckList from "./DeckList.svelte";
+  import DeckView from "./DeckView.svelte";
   import LoginPicker from "./LoginPicker.svelte";
-  import RoleBadge from "./RoleBadge.svelte";
 
   let { session, standalone = false }: { session: SeatSession; standalone?: boolean } = $props();
 
   const seat = $derived(session.state.seat);
   const tone = $derived(accountTone(seat.user?.email));
-  const deck = $derived(openDeck(session.state));
   let signingOut = $state(false);
   let error = $state<string | null>(null);
 
@@ -62,20 +60,7 @@
       <LoginPicker {session} notice={session.state.notice} />
     {:else}
       <DeckList {session} />
-      <section class="open-deck" aria-label="Open deck">
-        {#if deck}
-          <span class="eyebrow">Open deck</span>
-          <h3 class="deck-title">{deck.name}</h3>
-          <p class="deck-meta">
-            <RoleBadge role={deck.effective_access} />
-            <span>Owned by {deck.effective_access === "OWNER" ? "you" : ownerName(deck)}</span>
-            <span class="mono">deck v{deck.deck_version} · access v{deck.access_version}</span>
-          </p>
-          <p class="placeholder">The slide canvas is not built yet. This deck's role and versions update live.</p>
-        {:else}
-          <p class="placeholder">Choose a deck to open it.</p>
-        {/if}
-      </section>
+      <DeckView {session} />
     {/if}
   </div>
 </article>
@@ -89,6 +74,7 @@
     min-width: 0;
     display: flex;
     flex-direction: column;
+    container-type: inline-size;
   }
   .pane-head {
     display: flex;
@@ -108,23 +94,16 @@
   .pad { padding: 0.75rem 1.25rem 0; }
   .pane-body {
     display: grid;
-    grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.2fr);
+    grid-template-columns: minmax(14rem, 0.75fr) minmax(0, 1.6fr);
     gap: 1.25rem;
     padding: 1.1rem 1.25rem 1.4rem;
     flex: 1;
+    align-content: start;
   }
   .pane-body:has(> :global(form.login)) { grid-template-columns: 1fr; }
-  .open-deck {
-    border: 1.5px dashed var(--rule);
-    border-radius: var(--radius);
-    padding: 0.9rem 1rem;
-    align-self: start;
-    min-height: 10rem;
-  }
-  .deck-title { margin: 0.15rem 0 0.4rem; font-size: 1.4rem; overflow-wrap: anywhere; }
-  .deck-meta { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 0; font-size: 0.85rem; color: var(--graphite); }
-  .placeholder { color: var(--graphite); font-size: 0.9rem; margin: 0.8rem 0 0; }
-  @media (max-width: 70rem) {
+  .pane-body > :global(*) { min-width: 0; }
+  /* Side by side only when the pane itself is wide; otherwise the canvas gets the full width. */
+  @container (max-width: 60rem) {
     .pane-body { grid-template-columns: 1fr; }
   }
 </style>

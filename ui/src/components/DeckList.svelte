@@ -77,8 +77,8 @@
 
 <style>
   .decks { display: grid; gap: 1.1rem; align-content: start; }
-  .create { display: flex; gap: 0.5rem; align-items: end; }
-  .create .field { flex: 1; }
+  .create { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: end; }
+  .create .field { flex: 1 1 12rem; }
   .message { margin: -0.5rem 0 0; font-size: 0.9rem; }
   .group h3 { margin: 0 0 0.45rem; display: flex; gap: 0.45rem; align-items: baseline; }
   .count { color: var(--ink); font-size: 0.75rem; }

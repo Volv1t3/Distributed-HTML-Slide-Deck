@@ -1,11 +1,13 @@
-import { eventsUrl } from "./api";
-import { applySeatEvent, initialSeatState, type SeatState } from "./seatState";
+import { api, eventsUrl } from "./api";
+import {
+  applySeatEvent, initialSeatState, openDeckState, selectSlideState, type SeatState,
+} from "./seatState";
 import type { ClusterView, GatewayEvent, SeatId, SeatView } from "./types";
 
 /** Latest cluster snapshot from whichever seat stream delivered it last. */
 export const clusterStore = $state<{ view: ClusterView | null }>({ view: null });
 
-const EVENT_TYPES = ["seat", "cluster", "decks"] as const;
+const EVENT_TYPES = ["seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied"] as const;
 
 /** One browser seat: its SSE stream and the state rendered from it. */
 export class SeatSession {
@@ -53,7 +55,15 @@ export class SeatSession {
     this.handle({ type: "seat", data: seat });
   }
 
+  /** Open a deck: the gateway starts polling it and streams deck, slide and lock events. */
   open(deckId: string | null): void {
-    this.state = { ...this.state, openDeckId: deckId };
+    this.state = openDeckState(this.state, deckId);
+    void api.watch(this.id, deckId);
+  }
+
+  selectSlide(slideId: string): void {
+    if (!this.state.openDeckId) return;
+    this.state = selectSlideState(this.state, slideId);
+    void api.watch(this.id, this.state.openDeckId, slideId);
   }
 }

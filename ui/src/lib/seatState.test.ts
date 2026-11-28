@@ -46,7 +46,9 @@ describe("applySeatEvent", () => {
     let state = applySeatEvent(initialSeatState("a"), { type: "seat", data: sofia });
     state = applySeatEvent(state, { type: "decks", data: list(5, [deck("d1", "OWNER")]) });
     const expired = applySeatEvent(state, { type: "seat", data: { ...signedOut, reason: "REAUTH_REQUIRED" } });
-    expect(expired).toEqual({ seat: { ...signedOut, reason: "REAUTH_REQUIRED" }, decks: null, openDeckId: null, notice: "REAUTH_REQUIRED" });
+    expect(expired).toEqual({
+      ...initialSeatState("a"), seat: { ...signedOut, reason: "REAUTH_REQUIRED" }, notice: "REAUTH_REQUIRED",
+    });
   });
 
   it("ignores a deck list for a signed-out seat and stale reads", () => {
@@ -71,6 +73,7 @@ describe("applySeatEvent", () => {
     const revoked = applySeatEvent(downgraded, { type: "decks", data: list(7, [], []) });
     expect(revoked.openDeckId).toBeNull();
     expect(openDeck(revoked)).toBeNull();
+    expect(revoked.removed).toEqual({ deck_id: "shared", name: "shared" });
   });
 
   it("ignores event types it does not own", () => {

@@ -22,7 +22,7 @@ import time
 from typing import Any, Callable
 import urllib.request
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from auth_catalog import load_account_catalog
 from auth_dto import is_auth_secret_key, normalize_registered_email
@@ -35,6 +35,10 @@ SEAT_IDS = ("a", "b")
 DEFAULT_RETRY_DEADLINE = 10.0
 CLUSTER_POLL_INTERVAL = 1.0
 DECK_LIST_POLL_INTERVAL = 2.0
+VIEW_POLL_INTERVAL = 0.5
+# Event types derived from a seat's watched deck; cached so a reconnecting stream
+# can be sent the current state straight away.
+WATCH_EVENTS = ("deck", "slide", "locks")
 NEW_DECK_SIZE = (1280, 720)
 NEW_SLIDE_BACKGROUND = "#FFFFFFFF"
 MAX_DECK_NAME = 120
@@ -197,6 +201,12 @@ class Seat:
         self.user: dict | None = None
         self.session_id: str | None = None
         self.decks: dict | None = None  # last published ``decks`` event for this sign-in
+        # The deck and slide this seat's pane shows; None stops content polling.
+        self.watch: dict | None = None
+        self.snapshots: dict[str, dict] = {}  # last published event per WATCH_EVENTS type
+
+    def clear_watch(self) -> None:
+        self.watch, self.snapshots = None, {}
 
     def view(self) -> dict:
         return {"seat_id": self.seat_id, "signed_in": self.user is not None, "user": self.user}
@@ -250,7 +260,8 @@ class Gateway:
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
-        for name, target in (("ui-cluster-poller", self._poll_cluster), ("ui-deck-poller", self._poll_decks)):
+        for name, target in (("ui-cluster-poller", self._poll_cluster), ("ui-deck-poller", self._poll_decks),
+                             ("ui-view-poller", self._poll_views)):
             thread = threading.Thread(target=target, name=name, daemon=True)
             thread.start()
             self._pollers.append(thread)
@@ -276,6 +287,17 @@ class Gateway:
                     except Exception:  # one seat's failure must not stop the poller
                         pass
             self._stop.wait(DECK_LIST_POLL_INTERVAL)
+
+    def _poll_views(self) -> None:
+        """Refresh each watched deck about twice a second (protected leader reads)."""
+        while not self._stop.is_set():
+            for seat in self.seats.values():
+                if seat.watch is not None and self.events.subscriber_count(seat.seat_id):
+                    try:
+                        self.refresh_watch(seat.seat_id)
+                    except Exception:
+                        pass
+            self._stop.wait(VIEW_POLL_INTERVAL)
 
     # -- views -------------------------------------------------------------
 
@@ -389,13 +411,15 @@ class Gateway:
                 seat.client, seat.client_nodes = None, None
             self._release(seat.user["user_id"], seat_id)
             seat.user, seat.session_id, seat.decks = None, None, None
+            seat.clear_watch()
         self.events.publish("seat", seat.view(), seat_id=seat_id)
         return 200, {"status": "SIGNED_OUT", "revoked": revoked, "revoke_status": revoke_status,
                      "seat": seat.view()}
 
     # -- signed-in operations ----------------------------------------------
 
-    def _signed_in_call(self, seat_id: str, operation: str, args: dict) -> tuple[int, dict, Seat | None]:
+    def _signed_in_call(self, seat_id: str, operation: str, args: dict, *,
+                        retry: bool = True) -> tuple[int, dict, Seat | None]:
         """Send one operation for a signed-in seat; returns (http code, response, seat)."""
 
         seat = self.seats.get(seat_id)
@@ -409,7 +433,9 @@ class Gateway:
                 return 200, {"ok": False, "error": "CLUSTER_NOT_RUNNING"}, seat
             client, user = self._client_for(seat, nodes), seat.user
         request_id = f"ui-{seat_id}-{operation}-{uuid4()}"
-        response = self._retry(lambda: client.call(request_id, operation, args))
+        attempt = lambda: client.call(request_id, operation, args)  # noqa: E731
+        # Polling reads are not retried: the next cycle is the retry.
+        response = self._retry(attempt) if retry else attempt()
         if not response.get("ok") and response.get("error") == "REAUTH_REQUIRED":
             self._expire_session(seat, user)
         return 200, response, seat
@@ -424,6 +450,7 @@ class Gateway:
             seat.client, seat.client_nodes = None, None
             self._release(user["user_id"], seat.seat_id)
             seat.user, seat.session_id, seat.decks = None, None, None
+            seat.clear_watch()
         self.events.publish("seat", {**seat.view(), "reason": "REAUTH_REQUIRED"}, seat_id=seat.seat_id)
 
     def _owner(self, user_id: str) -> dict:
@@ -488,6 +515,142 @@ class Gateway:
             return code, {"status": status}
         self.list_decks(seat_id)
         return 200, {"status": "PUBLISHED", "deck": {"deck_id": deck_id, "name": name.strip()}}
+
+    # -- watched deck: live content --------------------------------------------
+
+    def set_watch(self, seat_id: str, deck_id: object, slide_id: object = None) -> tuple[int, dict]:
+        """Choose which deck (and slide) a seat's pane shows; None stops content polling."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        try:
+            deck = None if deck_id is None else str(UUID(str(deck_id)))
+            slide = None if slide_id is None or deck is None else str(UUID(str(slide_id)))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        with seat.lock:
+            if seat.user is None:
+                return 401, {"status": "NOT_SIGNED_IN"}
+            if deck is None:
+                seat.clear_watch()
+            else:
+                previous = seat.watch
+                seat.watch = {"deck_id": deck, "slide_id": slide}
+                if previous is None or previous["deck_id"] != deck:
+                    seat.snapshots = {}
+                elif previous["slide_id"] != slide:
+                    seat.snapshots.pop("slide", None)
+                    seat.snapshots.pop("locks", None)
+            watch = seat.watch
+        if watch is not None:
+            threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
+        return 200, {"status": "OK", "watch": watch}
+
+    def _lock_holder(self, session_id: object) -> dict | None:
+        for seat in self.seats.values():
+            user = seat.user
+            if user is not None and seat.session_id is not None and seat.session_id == session_id:
+                return {"seat_id": seat.seat_id, "user_id": user["user_id"],
+                        "first_name": user["first_name"], "last_name": user["last_name"],
+                        "email": user["email"]}
+        return None
+
+    def _emit_watch(self, seat: Seat, watch: dict, event_type: str, data: dict) -> None:
+        """Publish ``event_type`` only when it changed and the seat still watches ``watch``."""
+
+        comparable = {key: value for key, value in data.items() if key != "applied_index"}
+        with seat.lock:
+            if seat.watch != watch:
+                return
+            previous = seat.snapshots.get(event_type)
+            if previous is not None and {k: v for k, v in previous.items() if k != "applied_index"} == comparable:
+                return
+            seat.snapshots[event_type] = data
+        self.events.publish(event_type, data, seat_id=seat.seat_id)
+
+    def refresh_watch(self, seat_id: str) -> None:
+        """One polling cycle: preview, the viewed slide, then lock status of its elements."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return
+        with seat.lock:
+            watch = dict(seat.watch) if seat.watch is not None else None
+            previous_deck = seat.snapshots.get("deck")
+        if watch is None:
+            return
+        deck_id = watch["deck_id"]
+
+        def read(operation: str, args: dict) -> dict | None:
+            _, response, _ = self._signed_in_call(seat_id, operation, {"deck_id": deck_id, **args}, retry=False)
+            return response["result"] if response.get("ok") and isinstance(response.get("result"), dict) else None
+
+        preview = read("get_deck_preview", {})
+        if preview is None:
+            return  # transient: keep showing the last committed state
+        if preview.get("status") != "OK":
+            # ACCESS_DENIED: revoked, or never shared. Stop content polling at once.
+            with seat.lock:
+                if seat.watch != watch:
+                    return
+                seat.clear_watch()
+            self.events.publish("denied", {"deck_id": deck_id, "status": preview.get("status")},
+                                seat_id=seat_id)
+            threading.Thread(target=self.list_decks, args=(seat_id,), daemon=True).start()
+            return
+        metadata = preview["metadata"]
+        deck = {
+            "deck_id": deck_id, "name": metadata["name"],
+            "width_px": metadata["width_px"], "height_px": metadata["height_px"],
+            "owner": self._owner(str(metadata.get("owner_user_id"))),
+            "slide_ids": list(preview["slide_ids"]), "deck_version": preview["deck_version"],
+            "deck_settings_version": preview.get("deck_settings_version", 0),
+            "effective_access": preview["effective_access"], "access_version": preview["access_version"],
+            "applied_index": preview["applied_index"],
+        }
+        # Only a change of this seat's own role is an access event; roster changes for
+        # other users also bump access_version but leave this seat's role untouched.
+        if previous_deck is not None and previous_deck["effective_access"] != deck["effective_access"]:
+            self.events.publish("access", {
+                "deck_id": deck_id, "effective_access": deck["effective_access"],
+                "previous_access": previous_deck["effective_access"],
+                "access_version": deck["access_version"],
+            }, seat_id=seat_id)
+        self._emit_watch(seat, watch, "deck", deck)
+
+        slide_id = watch["slide_id"] if watch["slide_id"] in deck["slide_ids"] else (
+            deck["slide_ids"][0] if deck["slide_ids"] else None)
+        if slide_id is None:
+            self._emit_watch(seat, watch, "slide", {"deck_id": deck_id, "slide_id": None, "slide": None,
+                                                    "deck_version": deck["deck_version"],
+                                                    "applied_index": deck["applied_index"]})
+            self._emit_watch(seat, watch, "locks", {"deck_id": deck_id, "slide_id": None, "locks": {},
+                                                    "applied_index": deck["applied_index"]})
+            return
+        slide = read("get_slide", {"slide_id": slide_id})
+        if slide is None or slide.get("status") != "OK":
+            return  # deleted between reads: the next preview shows the new slide list
+        self._emit_watch(seat, watch, "slide", {
+            "deck_id": deck_id, "slide_id": slide_id, "slide": slide["slide"],
+            "deck_version": slide["deck_version"], "applied_index": slide["applied_index"],
+        })
+        locks: dict[str, dict] = {}
+        applied = slide["applied_index"]
+        for element in slide["slide"]["elements"]:
+            status = read("read_lock_status", {"element_id": element["element_id"]})
+            if status is None or status.get("status") != "OK":
+                return  # incomplete lock picture: keep the previous one
+            applied = max(applied, status["applied_index"])
+            lock = status.get("lock")
+            if lock:
+                holder = self._lock_holder(lock.get("session_id"))
+                locks[element["element_id"]] = {
+                    "holder": holder, "mine": holder is not None and holder["seat_id"] == seat_id,
+                    "fencing_token": lock.get("fencing_token"), "lease_epoch": lock.get("lease_epoch"),
+                }
+        self._emit_watch(seat, watch, "locks", {"deck_id": deck_id, "slide_id": slide_id, "locks": locks,
+                                                "applied_index": applied})
 
     def _reserve(self, user_id: str, seat_id: str) -> bool:
         with self._accounts_lock:
@@ -576,7 +739,7 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
             parts = self._route()
             try:
                 if len(parts) != 4 or parts[:2] != ["api", "seats"] or parts[3] not in {
-                        "login", "logout", "decks"}:
+                        "login", "logout", "decks", "watch"}:
                     return self._json(404, {"status": "NOT_FOUND"})
                 body = self._read_json()
                 if body is None:
@@ -585,6 +748,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                     code, result = gateway.login(parts[2], body.get("email"), body.get("password"))
                 elif parts[3] == "decks":
                     code, result = gateway.create_deck(parts[2], body.get("name"))
+                elif parts[3] == "watch":
+                    code, result = gateway.set_watch(parts[2], body.get("deck_id"), body.get("slide_id"))
                 else:
                     code, result = gateway.logout(parts[2])
                 return self._json(code, result)
@@ -608,6 +773,10 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                 self._send_event({"type": "cluster", "data": public(gateway.last_cluster())})
                 if seat.decks is not None:
                     self._send_event({"type": "decks", "data": public(seat.decks)})
+                for event_type in WATCH_EVENTS:
+                    snapshot = seat.snapshots.get(event_type)
+                    if snapshot is not None:
+                        self._send_event({"type": event_type, "data": public(snapshot)})
                 while not gateway._stop.is_set():
                     try:
                         event = subscriber.get(timeout=SSE_KEEPALIVE)

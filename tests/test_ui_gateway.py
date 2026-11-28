@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 from pathlib import Path
@@ -29,6 +30,7 @@ class FakeClient:
     login_script: list[dict] = []
     logout_script: list[dict] = []
     call_script: list[dict] = []
+    applied = 0
     # Fake committed deck state: deck_id -> {"name", "owner_user_id", "grants", ...}.
     decks: dict[str, dict] = {}
 
@@ -42,6 +44,10 @@ class FakeClient:
         FakeClient.instances.append(self)
 
     def call(self, request_id, op, args, **kwargs):
+        # Real responses are freshly decoded JSON; never hand out fake state by reference.
+        return copy.deepcopy(self._call(request_id, op, args))
+
+    def _call(self, request_id, op, args):
         self.calls.append((request_id, op, args))
         if FakeClient.call_script:
             return FakeClient.call_script.pop(0)
@@ -60,8 +66,36 @@ class FakeClient:
             metadata = args["presentation"]["metadata"]
             FakeClient.decks[metadata["deck_id"]] = {"name": metadata["name"],
                                                      "owner_user_id": metadata["owner_user_id"],
-                                                     "grants": {}}
+                                                     "grants": {}, "width_px": metadata["width_px"],
+                                                     "height_px": metadata["height_px"],
+                                                     "slides": args["presentation"]["slides"], "locks": {}}
             return {"ok": True, "result": {"status": "PUBLISHED"}}
+        if op in {"get_deck_preview", "get_slide", "read_lock_status"}:
+            FakeClient.applied += 1
+            deck = FakeClient.decks.get(args["deck_id"])
+            role = None if deck is None else (
+                "OWNER" if deck["owner_user_id"] == self.user_id else deck["grants"].get(self.user_id))
+            if role is None:
+                return {"ok": True, "result": {"status": "ACCESS_DENIED"}}
+            applied = FakeClient.applied
+            if op == "get_deck_preview":
+                return {"ok": True, "result": {
+                    "status": "OK", "applied_index": applied, "deck_id": args["deck_id"], "schema_version": 3,
+                    "deck_version": 1, "deck_settings_version": 0,
+                    "metadata": {"deck_id": args["deck_id"], "name": deck["name"], "owner_session_id": "s",
+                                 "owner_user_id": deck["owner_user_id"], "width_px": deck["width_px"],
+                                 "height_px": deck["height_px"]},
+                    "slide_ids": [slide["metadata"]["slide_id"] for slide in deck["slides"]],
+                    "effective_access": role, "access_version": len(deck["grants"]) + deck.get("bumps", 0)}}
+            if op == "get_slide":
+                slide = next((sl for sl in deck["slides"] if sl["metadata"]["slide_id"] == args["slide_id"]), None)
+                if slide is None:
+                    return {"ok": True, "result": {"status": "NOT_FOUND", "applied_index": applied}}
+                return {"ok": True, "result": {"status": "OK", "applied_index": applied, "deck_id": args["deck_id"],
+                                               "deck_version": 1, "slide": slide}}
+            return {"ok": True, "result": {"status": "OK", "applied_index": applied, "deck_id": args["deck_id"],
+                                           "element_id": args["element_id"], "element_version": 1,
+                                           "lock": deck["locks"].get(args["element_id"])}}
         return {"ok": True, "result": {"status": "OK"}}
 
     def login(self, request_id, email, password):
@@ -95,7 +129,7 @@ def _status(role: str, term: int = 3) -> dict:
 class GatewayTestBase(unittest.TestCase):
     def setUp(self) -> None:
         FakeClient.instances, FakeClient.login_script, FakeClient.logout_script = [], [], []
-        FakeClient.call_script, FakeClient.decks = [], {}
+        FakeClient.call_script, FakeClient.decks, FakeClient.applied = [], {}, 0
         self.workspace = tempfile.TemporaryDirectory()
         root = Path(self.workspace.name)
         self.run_dir, self.state_dir = root / "run", root / "ui-state"
@@ -344,6 +378,157 @@ class DeckTests(GatewayTestBase):
         self.assertEqual(self.gateway.list_decks("a"), (200, {"status": "CLUSTER_UNREACHABLE"}))
 
 
+def _element(element_id: str, content: str = "Hello") -> dict:
+    return {"element_id": element_id, "kind": "text_box", "version": 1, "creation_sequence": 1,
+            "configuration": {"content": content, "font_families": [], "generic_fallback": "sans-serif",
+                              "font_size": 2400, "color": "#000000FF", "x": 0, "y": 0}}
+
+
+class WatchTests(GatewayTestBase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.gateway.login("a", SOFIA[0], "pw")[1]["status"], "AUTHENTICATED")
+        self.assertEqual(self.gateway.login("b", SANTIAGO[0], "pw")[1]["status"], "AUTHENTICATED")
+        self.gateway.create_deck("a", "Watched")
+        self.deck_id = next(iter(FakeClient.decks))
+        self.deck = FakeClient.decks[self.deck_id]
+        self.slide_id = self.deck["slides"][0]["metadata"]["slide_id"]
+        self.element_id = str(uuid4())
+        self.deck["slides"][0]["elements"].append(_element(self.element_id))
+        time.sleep(0.2)  # let post-login deck refreshes settle
+        self.events = self.gateway.events.subscribe("a")
+
+    def drain(self) -> list[dict]:
+        events = []
+        while not self.events.empty():
+            events.append(self.events.get_nowait())
+        return events
+
+    def watch(self, seat: str = "a", slide_id: str | None = None) -> None:
+        code, body = self.gateway.set_watch(seat, self.deck_id, slide_id)
+        self.assertEqual((code, body["status"]), (200, "OK"))
+        time.sleep(0.2)  # the immediate refresh thread
+
+    def test_watch_validation(self) -> None:
+        self.assertEqual(self.gateway.set_watch("z", self.deck_id)[0], 404)
+        self.assertEqual(self.gateway.set_watch("a", "not-a-uuid")[0], 400)
+        self.gateway.logout("b")
+        self.assertEqual(self.gateway.set_watch("b", self.deck_id)[0], 401)
+        self.assertEqual(self.gateway.set_watch("a", None), (200, {"status": "OK", "watch": None}))
+
+    def test_first_cycle_sends_deck_slide_and_locks_then_only_changes(self) -> None:
+        self.watch()
+        types = [event["type"] for event in self.drain()]
+        self.assertEqual(types, ["deck", "slide", "locks"])
+        self.gateway.refresh_watch("a")
+        self.assertEqual(self.drain(), [], "an unchanged deck emits nothing despite a new applied_index")
+
+        self.deck["slides"][0]["elements"][0]["configuration"]["content"] = "Edited"
+        self.gateway.refresh_watch("a")
+        [event] = self.drain()
+        self.assertEqual(event["type"], "slide")
+        self.assertEqual(event["data"]["slide"]["elements"][0]["configuration"]["content"], "Edited")
+        self.assertEqual(event["data"]["slide_id"], self.slide_id)
+
+    def test_deck_event_carries_geometry_owner_and_role(self) -> None:
+        self.watch()
+        deck = next(event["data"] for event in self.drain() if event["type"] == "deck")
+        self.assertEqual((deck["width_px"], deck["height_px"], deck["effective_access"]), (1280, 720, "OWNER"))
+        self.assertEqual(deck["owner"]["first_name"], "Sofia")
+        self.assertEqual(deck["slide_ids"], [self.slide_id])
+        self.assertIn("applied_index", deck)
+
+    def test_lock_holders_are_named_by_seat_session(self) -> None:
+        santiago_session = self.gateway.seat("b").session_id
+        self.deck["locks"][self.element_id] = {"session_id": santiago_session, "fencing_token": 3, "lease_epoch": 0}
+        self.watch()
+        locks = next(event["data"] for event in self.drain() if event["type"] == "locks")["locks"]
+        lock = locks[self.element_id]
+        self.assertEqual((lock["holder"]["first_name"], lock["mine"], lock["fencing_token"]), ("Santiago", False, 3))
+        self.assertNotIn("session_id", json.dumps(locks))
+
+        self.deck["locks"][self.element_id]["session_id"] = self.gateway.seat("a").session_id
+        self.gateway.refresh_watch("a")
+        [event] = self.drain()
+        self.assertTrue(event["data"]["locks"][self.element_id]["mine"])
+
+        self.deck["locks"][self.element_id]["session_id"] = str(uuid4())
+        self.gateway.refresh_watch("a")
+        [event] = self.drain()
+        self.assertIsNone(event["data"]["locks"][self.element_id]["holder"], "another client")
+
+    def test_an_unknown_slide_falls_back_to_the_first_slide(self) -> None:
+        self.watch(slide_id=str(uuid4()))
+        slide = next(event["data"] for event in self.drain() if event["type"] == "slide")
+        self.assertEqual(slide["slide_id"], self.slide_id)
+
+    def test_role_change_emits_access_and_revocation_stops_polling(self) -> None:
+        self.deck["grants"][SANTIAGO[1]] = "EDIT"
+        self.drain()
+        events_b = self.gateway.events.subscribe("b")
+        self.watch("b")
+        self.deck["grants"][SANTIAGO[1]] = "VIEW"
+        self.deck["bumps"] = 1
+        self.gateway.refresh_watch("b")
+        types = []
+        while not events_b.empty():
+            event = events_b.get_nowait()
+            types.append(event["type"])
+            if event["type"] == "access":
+                self.assertEqual((event["data"]["previous_access"], event["data"]["effective_access"]),
+                                 ("EDIT", "VIEW"))
+        self.assertIn("access", types)
+
+        del self.deck["grants"][SANTIAGO[1]]
+        self.gateway.refresh_watch("b")
+        denied = [event for event in iter(lambda: events_b.get_nowait() if not events_b.empty() else None, None)
+                  if event["type"] == "denied"]
+        self.assertEqual(denied[0]["data"]["deck_id"], self.deck_id)
+        self.assertIsNone(self.gateway.seat("b").watch)
+        client_b = self.gateway.seat("b").client
+        content_reads = {"get_deck_preview", "get_slide", "read_lock_status"}
+        before = sum(op in content_reads for _, op, _ in client_b.calls)
+        self.gateway.refresh_watch("b")
+        after = sum(op in content_reads for _, op, _ in client_b.calls)
+        self.assertEqual(after, before, "no content reads after a denial")
+
+    def test_roster_changes_for_other_users_are_not_access_events(self) -> None:
+        self.watch()
+        self.drain()
+        self.deck["grants"][SANTIAGO[1]] = "EDIT"  # bumps access_version, Sofia stays OWNER
+        self.gateway.refresh_watch("a")
+        events = self.drain()
+        self.assertEqual([event["type"] for event in events], ["deck"])
+        self.assertEqual(events[0]["data"]["access_version"], 1)
+
+    def test_transient_failures_keep_the_last_state_silently(self) -> None:
+        self.watch()
+        self.drain()
+        FakeClient.call_script = [{"ok": False, "error": "NO_LEADER"}]
+        self.gateway.refresh_watch("a")
+        self.assertEqual(self.drain(), [])
+        self.assertIsNotNone(self.gateway.seat("a").watch)
+
+    def test_switching_decks_resets_snapshots(self) -> None:
+        self.watch()
+        self.drain()
+        self.gateway.create_deck("a", "Second")
+        other = next(deck_id for deck_id in FakeClient.decks if deck_id != self.deck_id)
+        self.gateway.set_watch("a", other)
+        time.sleep(0.2)
+        decks = [event["data"]["deck_id"] for event in self.drain() if event["type"] == "deck"]
+        self.assertEqual(decks, [other])
+        self.gateway.set_watch("a", self.deck_id)
+        time.sleep(0.2)
+        self.assertIn("deck", [event["type"] for event in self.drain()], "returning re-sends the deck")
+
+    def test_sign_out_clears_the_watch(self) -> None:
+        self.watch()
+        self.gateway.logout("a")
+        self.assertIsNone(self.gateway.seat("a").watch)
+        self.assertEqual(self.gateway.seat("a").snapshots, {})
+
+
 class HttpTests(GatewayTestBase):
     def setUp(self) -> None:
         super().setUp()
@@ -409,6 +594,22 @@ class HttpTests(GatewayTestBase):
         code, text = self.request("GET", "/api/seats/a/decks")
         self.assertEqual([deck["name"] for deck in json.loads(text)["owned"]], ["Over HTTP"])
         self.assertEqual(self.request("POST", "/api/seats/a/decks", {"name": ""})[0], 400)
+
+    def test_watch_endpoint_and_reconnect_resends_snapshots(self) -> None:
+        self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})
+        self.request("POST", "/api/seats/a/decks", {"name": "Live"})
+        deck_id = next(iter(FakeClient.decks))
+        code, text = self.request("POST", "/api/seats/a/watch", {"deck_id": deck_id})
+        self.assertEqual((code, json.loads(text)["watch"]["deck_id"]), (200, deck_id))
+        time.sleep(0.3)
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        sock.sendall(b"GET /api/seats/a/events HTTP/1.1\r\nHost: x\r\n\r\n")
+        received, deadline = b"", time.monotonic() + 5
+        while b"event: locks" not in received and time.monotonic() < deadline:
+            received += sock.recv(65536)
+        sock.close()
+        for event_type in (b"event: deck", b"event: slide", b"event: locks"):
+            self.assertIn(event_type, received)
 
     def test_cluster_endpoint(self) -> None:
         code, text = self.request("GET", "/api/cluster")
