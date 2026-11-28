@@ -477,12 +477,17 @@ OWNER_MANAGEMENT_READ_OPERATIONS: frozenset[str] = frozenset({
     "resolve_registered_user",
 })
 
+# Stage G (ADR-021): self-only cross-deck discovery of the caller's
+# non-NONE decks. Like ``query_grants`` it is allowed with no current role.
+MAX_ACCESSIBLE_DECKS = 256
+
 # Every read served only by the current leader after a fresh, bearer-checked
-# ReadIndex barrier. ``query_grants`` is self-permission discovery and is
-# allowed for an authenticated caller with no current role.
+# ReadIndex barrier. ``query_grants`` and ``list_accessible_decks`` are
+# self-permission discovery and are allowed for an authenticated caller with
+# no current role.
 PROTECTED_READ_OPERATIONS: frozenset[str] = (
     PROTECTED_CONTENT_READ_OPERATIONS | OWNER_MANAGEMENT_READ_OPERATIONS | {
-        "query_grants", "query_operation_receipt",
+        "query_grants", "query_operation_receipt", "list_accessible_decks",
     }
 )
 

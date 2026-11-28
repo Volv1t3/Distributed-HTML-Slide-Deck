@@ -16,6 +16,7 @@ from command_dto import (
     DeckRole,
     ELEMENT_OBSERVATION_READ_OPERATIONS,
     GRANTABLE_ROLES,
+    MAX_ACCESSIBLE_DECKS,
     CommandEnvelopeDTO,
     CreateElementPayloadDTO,
     AcquireLockPayloadDTO,
@@ -1155,6 +1156,34 @@ class KeyValueStateMachine:
             "deck_id": deck_id,
             "access_version": self._decks[deck_id]["access"]["access_version"],
             "applied_index": applied_index,
+        }
+
+    def list_accessible_decks(self, *, actor_user_id: str, applied_index: int) -> dict[str, Any]:
+        """Self-only discovery of every deck where the caller's role is not NONE (ADR-021).
+
+        Each entry exposes only fields a VIEW-or-higher caller already reads through
+        ``get_deck_preview``/``query_grants``. NONE, unknown and quarantined v2 decks
+        are omitted and not counted, so an empty list reveals nothing.
+        """
+        entries = []
+        for deck_id, deck in self._decks.items():
+            role = self.effective_access(deck_id, actor_user_id)
+            if role is DeckRole.NONE:
+                continue
+            entries.append({
+                "deck_id": deck_id,
+                "name": deck["metadata"]["name"],
+                "owner_user_id": str(deck["metadata"]["owner_user_id"]),
+                "effective_access": role.value,
+                "access_version": deck["access"]["access_version"],
+                "deck_version": deck["deck_version"],
+            })
+        entries.sort(key=lambda entry: (entry["name"], entry["deck_id"]))
+        return {
+            "status": "OK",
+            "applied_index": applied_index,
+            "decks": entries[:MAX_ACCESSIBLE_DECKS],
+            "truncated": len(entries) > MAX_ACCESSIBLE_DECKS,
         }
 
     def query_access_state(self, deck_id: str, *, actor_user_id: str, applied_index: int) -> dict[str, Any]:

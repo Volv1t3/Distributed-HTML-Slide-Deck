@@ -45,12 +45,17 @@ GUARANTEE = {
     "query_access_state": "linearizable",
     "resolve_registered_user": "linearizable",
     "migrate_legacy_deck": "linearizable",
+    # ADR-021: served through the same leader ReadIndex as query_grants, so the
+    # implementation is linearizable. It projects every deck at once, while the
+    # checker's reference state is one deck per object, so check.py cannot
+    # group it; this distinct class keeps it out of both checker passes.
+    "list_accessible_decks": "linearizable_cross_deck",
 }
 
 READS = {
     "get", "get_deck_preview", "get_slide", "get_element", "read_lock_status",
     "authoritative_refresh_element", "refresh_element", "query_grants", "query_operation_receipt",
-    "query_access_state", "resolve_registered_user",
+    "query_access_state", "resolve_registered_user", "list_accessible_decks",
 }
 PRESENTATION_MUTATIONS = {
     "publish_deck", "create_slide", "delete_slide", "reorder_slides", "create_element",
@@ -197,6 +202,23 @@ def _query_grants(state, args):
         "status": "OK", "effective_access": role, "deck_id": args["deck_id"],
         "access_version": state["access"]["access_version"],
     }
+
+
+def _list_accessible_decks(state, args):
+    """One deck's contribution to the caller's listing (ADR-021).
+
+    The per-deck reference state can only say whether this deck appears and
+    with which fields; the replica concatenates these entries across decks.
+    """
+
+    role = _effective_access(state, args.get(ACTOR_FIELD))
+    if role is DeckRole.NONE:
+        return {"status": "OK", "decks": [], "truncated": False}
+    return {"status": "OK", "truncated": False, "decks": [{
+        "deck_id": state["metadata"]["deck_id"], "name": state["metadata"]["name"],
+        "owner_user_id": state["metadata"]["owner_user_id"], "effective_access": role,
+        "access_version": state["access"]["access_version"], "deck_version": state["deck_version"],
+    }]}
 
 
 def _query_access_state(state, args):
@@ -435,6 +457,8 @@ def _apply_operation(state, op, args):
         return state, _query_grants(state, args)
     if op == "query_access_state":
         return state, _query_access_state(state, args)
+    if op == "list_accessible_decks":
+        return state, _list_accessible_decks(state, args)
     if op == "resolve_registered_user":
         return state, _resolve_registered_user(state, args)
     if op == "query_operation_receipt":

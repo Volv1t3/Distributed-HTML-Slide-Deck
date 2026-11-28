@@ -1402,6 +1402,10 @@ class App(Node):
             if not isinstance(original, str) or not 1 <= len(original) <= 256:
                 raise ValueError("original_request_id must be a nonempty request identity")
             return {"original_request_id": original}
+        if operation == "list_accessible_decks":
+            if set(args) - {"_auth"}:
+                raise ValueError("list_accessible_decks takes no arguments")
+            return {}
         parsed: dict[str, Any] = {"deck_id": cls._canonical_uuid(args.get("deck_id"))}
         if operation == "resolve_registered_user":
             parsed["email"] = parse_exact_email_query(args.get("email"))
@@ -1517,6 +1521,10 @@ class App(Node):
             if waiter.operation == "query_operation_receipt":
                 result = self._operation_receipt(waiter.client_id, actor_user_id,
                                                  waiter.args["original_request_id"])
+            elif waiter.operation == "list_accessible_decks":
+                result = machine.list_accessible_decks(
+                    actor_user_id=actor_user_id, applied_index=applied_index,
+                )
             elif waiter.operation == "query_grants":
                 result = machine.query_grants(
                     waiter.args["deck_id"], actor_user_id=actor_user_id, applied_index=applied_index,
