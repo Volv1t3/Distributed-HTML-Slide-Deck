@@ -56,12 +56,26 @@
     <header>
       <span class="eyebrow">Open deck</span>
       <h3 class="deck-title">{deck.name}</h3>
-      <p class="meta">
-        <RoleBadge role={deck.effective_access} />
-        <span>Owned by {deck.effective_access === "OWNER" ? "you" : ownerName(deck)}</span>
-        <span class="mono versions">deck v{deck.deck_version} · access v{deck.access_version} · as of index {deck.applied_index}</span>
-      </p>
+      {#if deck.draft}
+        <p class="meta"><span class="draft-chip">Draft</span><span>Only on this seat. Nobody else can see it until you publish it.</span></p>
+      {:else}
+        <p class="meta">
+          <RoleBadge role={deck.effective_access} />
+          <span>Owned by {deck.effective_access === "OWNER" ? "you" : ownerName(deck)}</span>
+          <span class="mono versions">deck v{deck.deck_version} · access v{deck.access_version} · as of index {deck.applied_index}</span>
+        </p>
+      {/if}
     </header>
+    {#if deck.draft}
+      <div class="publish">
+        <button class="button" type="button" disabled={session.busy || !session.online} onclick={() => session.publishDraft()}>
+          Publish deck
+        </button>
+        <span>{session.online
+          ? "Publishing sends this draft through the cluster. It stays private to you until you share it."
+          : "Publishing needs the cluster. Keep editing; go online to publish."}</span>
+      </div>
+    {/if}
 
     {#if state.accessChange}
       <p class="notice" role="status">
@@ -102,7 +116,7 @@
         <p class="placeholder">Select an element to edit it. Selecting takes its lock, so others see it's yours.</p>
       {/if}
       {#if controls.canEdit}<SettingsPanel {session} />{/if}
-      <JournalPanel {session} />
+      {#if !deck.draft}<JournalPanel {session} />{/if}
     {:else if deck.slide_ids.length === 0}
       <p class="placeholder">This deck has no slides.</p>
     {:else}
@@ -125,6 +139,14 @@
   }
   .notice.quiet { border-left-color: var(--graphite); color: var(--graphite); }
   .caption { margin: 0; font-size: 0.75rem; color: var(--graphite); }
+  .draft-chip {
+    font-family: var(--display); font-stretch: 112%; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.06em;
+    text-transform: uppercase; padding: 0.12rem 0.45rem; border-radius: 3px; border: 1.5px dashed var(--ink); color: var(--ink);
+  }
+  .publish {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.8rem; padding: 0.6rem 0.8rem;
+    border: 1.5px dashed var(--tone); border-radius: var(--radius); background: var(--surface); font-size: 0.88rem;
+  }
   .edit-message {
     margin: 0;
     padding: 0.4rem 0.7rem;

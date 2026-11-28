@@ -113,6 +113,13 @@ export interface Slide {
   elements: SlideElement[];
 }
 
+/** A private local draft (ADR-012): only on this seat, until published. */
+export interface DraftSummary {
+  deck_id: string;
+  name: string;
+  slide_count: number;
+}
+
 export interface DeckView {
   deck_id: string;
   name: string;
@@ -125,6 +132,8 @@ export interface DeckView {
   effective_access: Role;
   access_version: number;
   applied_index: number;
+  /** True while this is a local draft that has not been published. */
+  draft?: boolean;
 }
 
 export interface SlideEvent {
@@ -209,6 +218,7 @@ export type GatewayEvent =
   | { type: "seat"; data: SeatView }
   | { type: "cluster"; data: ClusterView }
   | { type: "decks"; data: DeckList }
+  | { type: "drafts"; data: { drafts: DraftSummary[] } }
   | { type: "deck"; data: DeckView }
   | { type: "slide"; data: SlideEvent }
   | { type: "locks"; data: LocksEvent }

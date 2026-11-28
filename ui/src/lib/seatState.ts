@@ -1,5 +1,5 @@
 import type {
-  AccessEvent, DeckList, DeckSummary, DeckView, GatewayEvent, JournalView, LocksEvent, SeatId, SeatView,
+  AccessEvent, DeckList, DeckSummary, DeckView, DraftSummary, GatewayEvent, JournalView, LocksEvent, SeatId, SeatView,
   SlideElement, SlideEvent,
 } from "./types";
 
@@ -13,6 +13,8 @@ export interface RemovedDeck {
 export interface SeatState {
   seat: SeatView;
   decks: DeckList | null;
+  /** This account's unpublished local drafts on this seat. */
+  drafts: DraftSummary[] | null;
   openDeckId: string | null;
   /** The slide the user chose; null means the gateway's default (first slide). */
   viewSlideId: string | null;
@@ -40,7 +42,7 @@ const EMPTY_DECK = {
 export function initialSeatState(seatId: SeatId): SeatState {
   return {
     seat: { seat_id: seatId, signed_in: false, user: null },
-    decks: null, openDeckId: null, viewSlideId: null, ...EMPTY_DECK, removed: null, notice: null,
+    decks: null, drafts: null, openDeckId: null, viewSlideId: null, ...EMPTY_DECK, removed: null, notice: null,
   };
 }
 
@@ -92,7 +94,9 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
       if (!state.seat.signed_in) return state; // a late list for a seat that already signed out
       if (stale(state.decks, event.data)) return state;
       const next = { ...state, decks: event.data };
-      const stillVisible = allDecks(event.data).some((deck) => deck.deck_id === state.openDeckId);
+      // A draft is not in the cluster's list; it stays open until published or deleted.
+      const stillVisible = allDecks(event.data).some((deck) => deck.deck_id === state.openDeckId)
+        || isOpenDraft(state);
       return state.openDeckId && !stillVisible ? removeOpenDeck(next, state) : next;
     }
     case "deck": {
@@ -101,7 +105,12 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
       const adopted = state.openDeckId === null && state.removed === null
         ? { ...state, openDeckId: event.data.deck_id }
         : state;
-      if (event.data.deck_id !== adopted.openDeckId || stale(adopted.deck, event.data)) return state;
+      if (event.data.deck_id !== adopted.openDeckId) return state;
+      // A draft's local revisions and the cluster's commit indexes are separate sequences:
+      // when a deck changes between draft and published, accept it and reset its views.
+      const crossed = adopted.deck !== null && !!adopted.deck.draft !== !!event.data.draft;
+      if (crossed) return { ...adopted, deck: event.data, slide: null, locks: null, unavailable: false };
+      if (stale(adopted.deck, event.data)) return state;
       return { ...adopted, deck: event.data, unavailable: false };
     }
     case "slide": {
@@ -116,6 +125,10 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
       // this seat's own acquire, so it does not end editing; a later save reports expiry.
       const lock = id === null ? undefined : event.data.locks[id];
       return lock && !lock.mine ? { ...next, selectedElementId: null } : next;
+    }
+    case "drafts": {
+      if (!state.seat.signed_in) return state;
+      return { ...state, drafts: event.data.drafts };
     }
     case "unavailable": {
       return event.data.deck_id === state.openDeckId ? { ...state, unavailable: true } : state;
@@ -135,6 +148,12 @@ export function applySeatEvent(state: SeatState, event: GatewayEvent): SeatState
     default:
       return state;
   }
+}
+
+/** True while the open deck is an unpublished local draft. */
+export function isOpenDraft(state: SeatState): boolean {
+  if (state.openDeckId === null) return false;
+  return state.deck?.draft === true || (state.drafts ?? []).some((draft) => draft.deck_id === state.openDeckId);
 }
 
 export function allDecks(list: DeckList | null): DeckSummary[] {

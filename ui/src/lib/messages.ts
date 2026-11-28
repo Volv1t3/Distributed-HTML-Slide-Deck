@@ -33,6 +33,8 @@ const MESSAGES: Record<string, string> = {
   INVALID_ELEMENT: "That value isn't allowed for this element.",
   NOT_FOUND: "That item no longer exists.",
   SLIDE_DELETED: "That slide was deleted.",
+  PUBLISH_NEEDS_ONLINE: "Publishing needs the cluster. Your draft stays saved here; go online to publish it.",
+  DECK_ALREADY_PUBLISHED: "This deck was already published.",
 };
 
 export function describeStatus(status: string): string {

@@ -51,6 +51,43 @@ class FakeClient:
     def register_deck_gate(self, user_id, deck_id, gate):
         pass
 
+    # Same contract as AuthenticatedClient's local drafts (ADR-012).
+    def _draft_path(self, deck_id):
+        return self.client_dir / "drafts" / f"{deck_id}.json"
+
+    def create_draft(self, presentation):
+        from command_dto import PresentationSnapshotV3DTO
+        if self.user_id is None:
+            raise PermissionError("a signed-in account is required for a local draft")
+        draft = copy.deepcopy(presentation)
+        draft["metadata"]["owner_user_id"] = self.user_id
+        validated = PresentationSnapshotV3DTO.model_validate(draft).model_dump(mode="json")
+        path = self._draft_path(validated["metadata"]["deck_id"])
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(validated))
+        return validated
+
+    def load_draft(self, deck_id):
+        draft = json.loads(self._draft_path(deck_id).read_text())
+        if draft["metadata"]["owner_user_id"] != self.user_id:
+            raise PermissionError("local draft belongs to another account")
+        return draft
+
+    def update_draft(self, deck_id, changes):
+        from command_dto import PresentationSnapshotV3DTO
+        draft = self.load_draft(deck_id)
+        for key, value in changes.items():
+            if key == "slides":
+                draft["slides"] = value
+            else:
+                draft["metadata"][key] = value
+        validated = PresentationSnapshotV3DTO.model_validate(draft).model_dump(mode="json")
+        self._draft_path(deck_id).write_text(json.dumps(validated))
+        return validated
+
+    def publish_draft(self, deck_id, request_id):
+        return self.call(request_id, "publish_deck", {"presentation": self.load_draft(deck_id)})
+
     def call(self, request_id, op, args, **kwargs):
         # Real responses are freshly decoded JSON; never hand out fake state by reference.
         return copy.deepcopy(self._call(request_id, op, args))
@@ -255,6 +292,14 @@ class GatewayTestBase(unittest.TestCase):
         self.gateway.close()
         self.workspace.cleanup()
 
+    def publish_new_deck(self, seat: str, name: str) -> str:
+        """Create a local draft and publish it, as a user would with Create deck then Publish."""
+        code, body = self.gateway.create_deck(seat, name)
+        self.assertEqual((code, body["status"]), (200, "DRAFT_CREATED"), body)
+        code, published = self.gateway.publish_draft(seat, body["deck"]["deck_id"])
+        self.assertEqual((code, published["status"]), (200, "PUBLISHED"), published)
+        return body["deck"]["deck_id"]
+
     def write_cluster(self) -> None:
         (self.run_dir / "cluster.json").write_text(json.dumps({
             "names": ["n1", "n2", "n3"],
@@ -419,10 +464,13 @@ class DeckTests(GatewayTestBase):
         self.assertEqual(self.gateway.create_deck("a", "Deck"), (401, {"status": "NOT_SIGNED_IN"}))
         self.assertEqual(self.gateway.list_decks("z"), (404, {"status": "UNKNOWN_SEAT"}))
 
-    def test_create_deck_publishes_a_private_v3_deck_owned_by_the_seat(self) -> None:
+    def test_create_deck_makes_a_local_draft_that_publishes_as_a_private_v3_deck(self) -> None:
         client = self.signed_in("a", SOFIA)
         code, body = self.gateway.create_deck("a", "  Quarterly review ")
-        self.assertEqual((code, body["status"], body["deck"]["name"]), (200, "PUBLISHED", "Quarterly review"))
+        self.assertEqual((code, body["status"], body["deck"]["name"]), (200, "DRAFT_CREATED", "Quarterly review"))
+        self.assertEqual([op for _, op, _ in client.calls if op == "publish_deck"], [], "a draft is local")
+        code, published = self.gateway.publish_draft("a", body["deck"]["deck_id"])
+        self.assertEqual(published["status"], "PUBLISHED")
         _, op, args = next(call for call in client.calls if call[1] == "publish_deck")
         presentation = args["presentation"]
         self.assertEqual(set(args), {"presentation"})
@@ -442,7 +490,7 @@ class DeckTests(GatewayTestBase):
     def test_list_groups_owned_and_shared_with_owner_names_and_no_secrets(self) -> None:
         self.signed_in("a", SOFIA)
         self.signed_in("b", SANTIAGO)
-        self.gateway.create_deck("a", "Mine")
+        self.publish_new_deck("a", "Mine")
         deck_id = next(iter(FakeClient.decks))
         FakeClient.decks[deck_id]["grants"][SANTIAGO[1]] = "EDIT"
         code, sofia = self.gateway.list_decks("a")
@@ -462,10 +510,15 @@ class DeckTests(GatewayTestBase):
         subscriber = self.gateway.events.subscribe("a")
         self.gateway.list_decks("a")
         self.assertTrue(subscriber.empty(), "an unchanged list emits nothing")
-        self.gateway.create_deck("a", "New")
-        event = subscriber.get_nowait()
-        self.assertEqual(event["type"], "decks")
+        self.publish_new_deck("a", "New")
+        events = []
+        while not subscriber.empty():
+            events.append(subscriber.get_nowait())
+        [event] = [event for event in events if event["type"] == "decks"]
         self.assertEqual([deck["name"] for deck in event["data"]["owned"]], ["New"])
+        time.sleep(0.2)
+        while not subscriber.empty():
+            subscriber.get_nowait()
         self.gateway.list_decks("a")
         self.assertTrue(subscriber.empty())
 
@@ -499,7 +552,7 @@ class WatchTests(GatewayTestBase):
         super().setUp()
         self.assertEqual(self.gateway.login("a", SOFIA[0], "pw")[1]["status"], "AUTHENTICATED")
         self.assertEqual(self.gateway.login("b", SANTIAGO[0], "pw")[1]["status"], "AUTHENTICATED")
-        self.gateway.create_deck("a", "Watched")
+        self.publish_new_deck("a", "Watched")
         self.deck_id = next(iter(FakeClient.decks))
         self.deck = FakeClient.decks[self.deck_id]
         self.slide_id = self.deck["slides"][0]["metadata"]["slide_id"]
@@ -622,7 +675,7 @@ class WatchTests(GatewayTestBase):
     def test_switching_decks_resets_snapshots(self) -> None:
         self.watch()
         self.drain()
-        self.gateway.create_deck("a", "Second")
+        self.publish_new_deck("a", "Second")
         other = next(deck_id for deck_id in FakeClient.decks if deck_id != self.deck_id)
         self.gateway.set_watch("a", other)
         time.sleep(0.2)
@@ -651,7 +704,7 @@ class EditingFixture(GatewayTestBase):
         super().setUp()
         self.gateway.login("a", SOFIA[0], "pw")
         self.gateway.login("b", SANTIAGO[0], "pw")
-        self.gateway.create_deck("a", "Editable")
+        self.publish_new_deck("a", "Editable")
         self.deck_id = next(iter(FakeClient.decks))
         self.deck = FakeClient.decks[self.deck_id]
         self.slide_id = self.deck["slides"][0]["metadata"]["slide_id"]
@@ -865,7 +918,7 @@ class OfflineTests(EditingFixture):
         self.assertEqual((last["status"], last["lifecycle"]), ("STALE_TOKEN", "REJECTED_FINAL"))
 
     def test_a_deck_never_opened_online_opens_offline_from_the_local_copy(self) -> None:
-        self.gateway.create_deck("a", "Opened offline")
+        self.publish_new_deck("a", "Opened offline")
         other = next(deck_id for deck_id in FakeClient.decks if deck_id != self.deck_id)
         second_slide = {"metadata": {"slide_id": str(uuid4()), "background": "#000000FF"}, "elements": []}
         FakeClient.decks[other]["slides"].append(second_slide)
@@ -919,6 +972,106 @@ class OfflineTests(EditingFixture):
         self.gateway.logout("a")
         self.gateway.login("a", SOFIA[0], "pw")
         self.assertTrue(self.gateway.seat("a").online)
+
+
+class DraftTests(GatewayTestBase):
+    """ADR-012: create and edit a private local draft, online or offline, then publish it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.assertEqual(self.gateway.login("a", SOFIA[0], "pw")[1]["status"], "AUTHENTICATED")
+        time.sleep(0.2)
+        self.events = self.gateway.events.subscribe("a")
+
+    def drain(self) -> list[dict]:
+        events = []
+        while not self.events.empty():
+            events.append(self.events.get_nowait())
+        return events
+
+    def cluster_calls(self) -> list[str]:
+        return [op for _, op, _ in self.gateway.seat("a").client.calls]
+
+    def offline_draft(self) -> tuple[str, str]:
+        self.gateway.set_online("a", False)
+        before = len(self.cluster_calls())
+        code, body = self.gateway.create_deck("a", "Offline idea")
+        self.assertEqual((code, body["status"]), (200, "DRAFT_CREATED"))
+        deck_id = body["deck"]["deck_id"]
+        self.gateway.set_watch("a", deck_id)
+        time.sleep(0.3)
+        slide_id = self.gateway.seat("a").snapshots["slide"]["slide_id"]
+        self.calls_before = before
+        return deck_id, slide_id
+
+    def test_a_draft_is_created_listed_and_opened_offline_without_the_cluster(self) -> None:
+        deck_id, _ = self.offline_draft()
+        events = self.drain()
+        drafts = [e["data"]["drafts"] for e in events if e["type"] == "drafts"][-1]
+        self.assertEqual([(d["deck_id"], d["name"], d["slide_count"]) for d in drafts],
+                         [(deck_id, "Offline idea", 1)])
+        deck = self.gateway.seat("a").snapshots["deck"]
+        self.assertEqual((deck["draft"], deck["effective_access"], deck["owner"]["first_name"]),
+                         (True, "OWNER", "Sofia"))
+        self.assertEqual(self.cluster_calls()[self.calls_before:], [])
+
+    def test_draft_edits_apply_locally_and_validate(self) -> None:
+        deck_id, slide_id = self.offline_draft()
+        code, body = self.gateway.create_element("a", deck_id, slide_id, {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual(body["status"], "DRAFT_SAVED")
+        element_id = body["element_id"]
+        self.assertEqual(self.gateway.element_action("a", deck_id, element_id, "acquire_lock", {})[1]["status"],
+                         "DRAFT_SAVED", "no lock needed in a private draft")
+        self.assertEqual(self.gateway.update_element("a", deck_id, element_id, {
+            "patch": {"fill": "#E0A100FF"}, "fencing_token": 1, "expected_version": 1})[1]["status"], "DRAFT_SAVED")
+        self.assertEqual(self.gateway.update_element("a", deck_id, element_id, {
+            "patch": {"width": 99}, "fencing_token": 1, "expected_version": 1})[0], 200)
+        self.assertEqual(self.gateway.slide_action("a", deck_id, "create_slide", None, {
+            "expected_deck_version": 0, "insert_after_slide_id": slide_id})[1]["status"], "DRAFT_SAVED")
+        self.assertEqual(self.gateway.update_deck_settings("a", deck_id, {
+            "expected_deck_settings_version": 0, "patch": {"name": "Renamed offline"}})[1]["status"], "DRAFT_SAVED")
+        draft = self.gateway.seat("a").client.load_draft(deck_id)
+        self.assertEqual(draft["metadata"]["name"], "Renamed offline")
+        self.assertEqual(len(draft["slides"]), 2)
+        element = draft["slides"][0]["elements"][0]
+        self.assertEqual((element["configuration"]["fill"], element["configuration"]["width"]), ("#E0A100FF", 99))
+        # The model's rules still apply to draft edits.
+        code, body = self.gateway.update_element("a", deck_id, element_id, {
+            "patch": {"fill": "blue"}, "fencing_token": 1, "expected_version": 1})
+        self.assertEqual((code, body["status"]), (400, "INVALID_ELEMENT"))
+        self.gateway.element_action("a", deck_id, element_id, "delete_element", {"fencing_token": 1, "expected_version": 1})
+        self.assertEqual(self.gateway.seat("a").client.load_draft(deck_id)["slides"][0]["elements"], [])
+        self.assertEqual(self.cluster_calls()[self.calls_before:], [])
+        time.sleep(0.3)
+        revisions = [e["data"]["applied_index"] for e in self.drain() if e["type"] == "deck"]
+        self.assertEqual(revisions, sorted(revisions), "draft views never look stale")
+
+    def test_publishing_needs_online_then_turns_the_draft_into_an_owned_deck(self) -> None:
+        deck_id, slide_id = self.offline_draft()
+        self.gateway.create_element("a", deck_id, slide_id, {"kind": "rectangle", "configuration": RECT})
+        self.assertEqual(self.gateway.publish_draft("a", deck_id), (409, {"status": "PUBLISH_NEEDS_ONLINE"}))
+        self.gateway.set_online("a", True)
+        time.sleep(0.3)
+        code, body = self.gateway.publish_draft("a", deck_id)
+        self.assertEqual((code, body["status"]), (200, "PUBLISHED"))
+        published = FakeClient.decks[deck_id]
+        self.assertEqual((published["owner_user_id"], len(published["slides"][0]["elements"])), (SOFIA[1], 1))
+        self.assertEqual(self.gateway._drafts(self.gateway.seat("a")), [])
+        self.assertEqual([d["deck_id"] for d in self.gateway.seat("a").decks["owned"]], [deck_id])
+        time.sleep(0.4)
+        self.assertNotIn("draft", self.gateway.seat("a").snapshots["deck"], "now read from the leader")
+        self.assertEqual(self.gateway.publish_draft("a", deck_id)[0], 404)
+
+    def test_drafts_belong_to_their_account(self) -> None:
+        deck_id, _ = self.offline_draft()
+        self.gateway.set_online("a", True)
+        self.gateway.logout("a")
+        self.gateway.login("a", SANTIAGO[0], "pw")
+        self.assertEqual(self.gateway._drafts(self.gateway.seat("a")), [])
+        self.assertEqual(self.gateway.publish_draft("a", deck_id)[0], 404)
+        self.gateway.logout("a")
+        self.gateway.login("a", SOFIA[0], "pw")
+        self.assertEqual([d["deck_id"] for d in self.gateway._drafts(self.gateway.seat("a"))], [deck_id])
 
 
 class HttpTests(GatewayTestBase):
@@ -982,6 +1135,9 @@ class HttpTests(GatewayTestBase):
         self.assertEqual(self.request("GET", "/api/seats/a/decks")[0], 401)
         self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})
         code, text = self.request("POST", "/api/seats/a/decks", {"name": "Over HTTP"})
+        self.assertEqual((code, json.loads(text)["status"]), (200, "DRAFT_CREATED"))
+        deck_id = json.loads(text)["deck"]["deck_id"]
+        code, text = self.request("POST", f"/api/seats/a/decks/{deck_id}/publish", {})
         self.assertEqual((code, json.loads(text)["status"]), (200, "PUBLISHED"))
         code, text = self.request("GET", "/api/seats/a/decks")
         self.assertEqual([deck["name"] for deck in json.loads(text)["owned"]], ["Over HTTP"])
@@ -989,7 +1145,8 @@ class HttpTests(GatewayTestBase):
 
     def test_watch_endpoint_and_reconnect_resends_snapshots(self) -> None:
         self.request("POST", "/api/seats/a/login", {"email": SOFIA[0], "password": "pw"})
-        self.request("POST", "/api/seats/a/decks", {"name": "Live"})
+        _, text = self.request("POST", "/api/seats/a/decks", {"name": "Live"})
+        self.request("POST", f"/api/seats/a/decks/{json.loads(text)['deck']['deck_id']}/publish", {})
         deck_id = next(iter(FakeClient.decks))
         code, text = self.request("POST", "/api/seats/a/watch", {"deck_id": deck_id})
         self.assertEqual((code, json.loads(text)["watch"]["deck_id"]), (200, deck_id))
@@ -1016,6 +1173,7 @@ class HttpTests(GatewayTestBase):
                              ("DELETE", ["decks", deck, "elements", element])):
             self.assertIsNotNone(_mutation_route(method, rest), (method, rest))
         self.assertIsNotNone(_mutation_route("POST", ["online"]))
+        self.assertIsNotNone(_mutation_route("POST", ["decks", deck, "publish"]))
         self.assertIsNotNone(_mutation_route("POST", ["offline"]))
         self.assertIsNone(_mutation_route("GET", ["decks", deck, "settings"]))
         self.assertIsNone(_mutation_route("DELETE", ["decks"]))

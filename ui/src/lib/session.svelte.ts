@@ -2,21 +2,21 @@ import { api, editApi, eventsUrl } from "./api";
 import { describeEdit, describeStatus } from "./messages";
 import { expectedVersion } from "./pending";
 import {
-  applySeatEvent, currentSlideId, initialSeatState, openDeckState, selectedElement, selectElementState,
-  selectSlideState, type SeatState,
+  applySeatEvent, currentSlideId, initialSeatState, isOpenDraft, openDeckState, selectedElement,
+  selectElementState, selectSlideState, type SeatState,
 } from "./seatState";
 import type { ClusterView, EditResult, GatewayEvent, SeatId, SeatView } from "./types";
 
 const SUCCESS = new Set([
   "CREATED_AND_LOCKED", "LOCK_ACQUIRED", "ALREADY_HELD", "RELEASED", "SAVED", "DELETED", "CREATED",
-  "REORDERED", "DECK_SETTINGS_UPDATED", "SLIDE_SETTINGS_UPDATED",
+  "REORDERED", "DECK_SETTINGS_UPDATED", "SLIDE_SETTINGS_UPDATED", "DRAFT_SAVED",
 ]);
 
 /** Latest cluster snapshot from whichever seat stream delivered it last. */
 export const clusterStore = $state<{ view: ClusterView | null }>({ view: null });
 
 const EVENT_TYPES = [
-  "seat", "cluster", "decks", "deck", "slide", "locks", "access", "denied", "journal", "unavailable",
+  "seat", "cluster", "decks", "drafts", "deck", "slide", "locks", "access", "denied", "journal", "unavailable",
 ] as const;
 
 /** One browser seat: its SSE stream and the state rendered from it. */
@@ -100,6 +100,7 @@ export class SeatSession {
   }
 
   #myToken(elementId: string): number | null {
+    if (isOpenDraft(this.state)) return 1; // a private draft has a single writer and no locks
     const lock = this.state.locks?.locks[elementId];
     return lock?.mine ? lock.fencing_token : null;
   }
@@ -123,6 +124,10 @@ export class SeatSession {
     const edits = this.#edits();
     if (!edits || this.state.selectedElementId === elementId) return;
     await this.deselect();
+    if (isOpenDraft(this.state)) {
+      this.state = selectElementState(this.state, elementId); // no lock to take in a draft
+      return;
+    }
     const result = await this.#run(edits.acquire(elementId), true);
     if (result.status === "LOCK_ACQUIRED" || result.status === "ALREADY_HELD") {
       this.state = selectElementState(this.state, elementId);
@@ -134,6 +139,7 @@ export class SeatSession {
     const id = this.state.selectedElementId;
     if (!edits || id === null) return;
     this.state = selectElementState(this.state, null);
+    if (isOpenDraft(this.state)) return;
     const token = this.#myToken(id);
     if (token !== null) await this.#run(edits.release(id, token), true);
   }
@@ -144,9 +150,11 @@ export class SeatSession {
     if (!edits || !slideId) return;
     await this.deselect();
     const result = await this.#run(edits.createElement(slideId, element), true);
-    const elementId = result.intention?.element_id;
-    // The creator already holds the new element's lock.
-    if (result.status === "CREATED_AND_LOCKED" && elementId) this.state = selectElementState(this.state, elementId);
+    const elementId = result.intention?.element_id ?? (result.element_id as string | undefined);
+    // The creator already holds the new element's lock (or, in a draft, needs none).
+    if ((result.status === "CREATED_AND_LOCKED" || result.status === "DRAFT_SAVED") && elementId) {
+      this.state = selectElementState(this.state, elementId);
+    }
   }
 
   async updateSelected(patch: object): Promise<void> {
@@ -200,6 +208,18 @@ export class SeatSession {
     if (!edits || !slide) return;
     const version = (slide.metadata as { slide_settings_version?: number }).slide_settings_version ?? 0;
     await this.#run(edits.slideSettings(slide.metadata.slide_id, { background }, version));
+  }
+
+  /** Publish the open draft through Raft (ADR-012). Needs the seat online. */
+  async publishDraft(): Promise<void> {
+    const deckId = this.state.openDeckId;
+    if (!deckId || !isOpenDraft(this.state)) return;
+    await this.deselect();
+    this.busy = true;
+    const result = await api.publishDraft(this.id, deckId);
+    this.busy = false;
+    const ok = result.status === "PUBLISHED";
+    this.editMessage = { text: ok ? "Published. The deck is now in the cluster and private to you until you share it." : describeStatus(result.status), ok };
   }
 
   async saveDeckSettings(patch: object): Promise<void> {

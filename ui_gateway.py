@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from copy import deepcopy
 import json
 import mimetypes
 import os
@@ -216,6 +217,10 @@ class Seat:
         # Locks this seat holds and keeps renewing: (deck_id, element_id) -> fencing token.
         self.held_locks: dict[tuple[str, str], int] = {}
         self.online = True
+        # Private local drafts (ADR-012): last published ``drafts`` event and, per draft,
+        # a strictly increasing revision used as the events' applied_index.
+        self.drafts: dict | None = None
+        self.draft_revisions: dict[str, int] = {}
         # Local copy of committed reads, per deck, so decks open while offline:
         # deck_id -> {"deck": event, "slides": {slide_id: event}, "locks": {slide_id: event}}.
         self.cache: dict[str, dict] = {}
@@ -223,6 +228,7 @@ class Seat:
     def reset_session(self) -> None:
         """Forget per-sign-in state. Journals stay on disk for the account."""
         self.journals, self.held_locks, self.cache = {}, {}, {}
+        self.drafts, self.draft_revisions = None, {}
         self.clear_watch()
 
     def clear_watch(self) -> None:
@@ -425,6 +431,7 @@ class Gateway:
                     self._release(profile["user_id"], seat_id)
         self.events.publish("seat", seat.view(), seat_id=seat_id)
         threading.Thread(target=self.list_decks, args=(seat_id,), daemon=True).start()
+        self._publish_drafts(seat)
         return 200, {"status": "AUTHENTICATED", "seat": seat.view()}
 
     def logout(self, seat_id: str) -> tuple[int, dict]:
@@ -525,7 +532,10 @@ class Gateway:
         return 200, body
 
     def create_deck(self, seat_id: str, name: object) -> tuple[int, dict]:
-        """Publish a private v3 deck owned by the seat's account with one blank slide."""
+        """Create a private local draft (ADR-012) owned by the seat's account, online or offline.
+
+        Nothing is sent to the cluster; ``publish_draft`` publishes it later.
+        """
 
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > MAX_DECK_NAME:
             return 400, {"status": "INVALID_REQUEST"}
@@ -545,12 +555,191 @@ class Gateway:
             "slides": [{"metadata": {"slide_id": slide_id, "background": NEW_SLIDE_BACKGROUND},
                         "elements": []}],
         }
-        code, response, _ = self._signed_in_call(seat_id, "publish_deck", {"presentation": presentation})
+        with seat.lock:
+            client = seat.client
+        if client is None:
+            return 401, {"status": "NOT_SIGNED_IN"}
+        try:
+            client.create_draft(presentation)
+        except (ValueError, PermissionError, FileExistsError) as error:
+            return 400, {"status": "INVALID_REQUEST", "detail": _first_error(error)}
+        self._publish_drafts(seat)
+        return 200, {"status": "DRAFT_CREATED", "deck": {"deck_id": deck_id, "name": name.strip()}}
+
+    # -- private local drafts (ADR-012) ------------------------------------------
+
+    @staticmethod
+    def _draft_file(seat: Seat, deck_id: str) -> Path:
+        return seat.directory / "drafts" / f"{deck_id}.json"
+
+    def _load_draft(self, seat: Seat, deck_id: str) -> dict | None:
+        """This account's draft, or None (no draft, or one owned by another account)."""
+        client = seat.client
+        if client is None or not self._draft_file(seat, deck_id).exists():
+            return None
+        try:
+            return client.load_draft(deck_id)
+        except (PermissionError, ValueError, OSError):
+            return None
+
+    def _drafts(self, seat: Seat) -> list[dict]:
+        directory = seat.directory / "drafts"
+        drafts = []
+        for path in sorted(directory.glob("*.json")) if directory.exists() else ():
+            try:
+                deck_id = str(UUID(path.stem))
+            except ValueError:
+                continue
+            draft = self._load_draft(seat, deck_id)
+            if draft is not None:
+                drafts.append({"deck_id": deck_id, "name": draft["metadata"]["name"],
+                               "slide_count": len(draft["slides"])})
+        return sorted(drafts, key=lambda draft: (draft["name"], draft["deck_id"]))
+
+    def _publish_drafts(self, seat: Seat) -> None:
+        body = {"drafts": self._drafts(seat)}
+        with seat.lock:
+            if seat.user is None:
+                return
+            seat.drafts = body
+        self.events.publish("drafts", body, seat_id=seat.seat_id)
+
+    def _draft_revision(self, seat: Seat, deck_id: str, *, bump: bool = False) -> int:
+        """Strictly increasing per draft, so the UI never drops a draft view as stale."""
+        with seat.lock:
+            current = seat.draft_revisions.get(deck_id)
+            if current is None or bump:
+                current = max((current or 0) + 1, time.time_ns() // 1000)
+                seat.draft_revisions[deck_id] = current
+            return current
+
+    def _serve_draft(self, seat: Seat, watch: dict, draft: dict) -> None:
+        deck_id = watch["deck_id"]
+        revision = self._draft_revision(seat, deck_id)
+        metadata = draft["metadata"]
+        slide_ids = [slide["metadata"]["slide_id"] for slide in draft["slides"]]
+        self._emit_watch(seat, watch, "deck", {
+            "deck_id": deck_id, "name": metadata["name"], "width_px": metadata["width_px"],
+            "height_px": metadata["height_px"], "owner": self._owner(str(metadata["owner_user_id"])),
+            "slide_ids": slide_ids, "deck_version": 0, "deck_settings_version": 0,
+            "effective_access": "OWNER", "access_version": 0, "applied_index": revision, "draft": True,
+        })
+        slide_id = watch["slide_id"] if watch["slide_id"] in slide_ids else (slide_ids[0] if slide_ids else None)
+        if slide_id is None:
+            self._emit_watch(seat, watch, "slide", {"deck_id": deck_id, "slide_id": None, "slide": None,
+                                                    "deck_version": 0, "applied_index": revision})
+            return
+        ordinal = slide_ids.index(slide_id)
+        slide = deepcopy(draft["slides"][ordinal])
+        slide["metadata"]["ordinal"] = ordinal
+        for index, element in enumerate(slide["elements"]):
+            element["creation_sequence"] = index + 1
+        slide["elements"].sort(key=lambda element: (element["configuration"].get("z_index", 0),
+                                                    element["creation_sequence"]))
+        self._emit_watch(seat, watch, "slide", {"deck_id": deck_id, "slide_id": slide_id, "slide": slide,
+                                                "deck_version": 0, "applied_index": revision})
+        # A private draft has a single writer, so it has no locks.
+        self._emit_watch(seat, watch, "locks", {"deck_id": deck_id, "slide_id": slide_id, "locks": {},
+                                                "applied_index": revision})
+
+    def _edit_draft(self, seat: Seat, deck_id: str, operation: str, arguments: dict) -> tuple[int, dict]:
+        """Apply one edit to the local draft snapshot; no lock, journal or network (ADR-012 §2)."""
+
+        with seat.edit_lock:
+            draft = self._load_draft(seat, deck_id)
+            if draft is None:
+                return 404, {"status": "NOT_FOUND"}
+            slides = draft["slides"]
+            changes: dict[str, Any] = {}
+
+            def slide_by_id(slide_id: str) -> dict:
+                return next(slide for slide in slides if slide["metadata"]["slide_id"] == slide_id)
+
+            def element_by_id(element_id: str) -> tuple[dict, dict]:
+                return next((slide, element) for slide in slides for element in slide["elements"]
+                            if element["element_id"] == element_id)
+
+            result: dict[str, Any] = {"status": "DRAFT_SAVED"}
+            try:
+                if operation in {"acquire_lock", "release_lock"}:
+                    return 200, result  # nothing to lock in a single-writer draft
+                if operation == "create_element":
+                    slide_by_id(arguments["slide_id"])["elements"].append(arguments["element"])
+                    result["element_id"] = arguments["element"]["element_id"]
+                elif operation == "update_element":
+                    _, element = element_by_id(arguments["element_id"])
+                    validated = PresentationElementDTO.model_validate({
+                        "element_id": element["element_id"], "kind": element["kind"],
+                        "configuration": {**element["configuration"], **arguments["patch"]}})
+                    element["configuration"] = validated.configuration.model_dump(mode="json")
+                elif operation == "delete_element":
+                    slide, element = element_by_id(arguments["element_id"])
+                    slide["elements"].remove(element)
+                elif operation == "create_slide":
+                    after = arguments.get("insert_after_slide_id")
+                    ids = [slide["metadata"]["slide_id"] for slide in slides]
+                    slides.insert(ids.index(after) + 1 if after in ids else len(slides), arguments["slide"])
+                elif operation == "delete_slide":
+                    slides.remove(slide_by_id(arguments["slide_id"]))
+                elif operation == "reorder_slides":
+                    order = arguments["slide_ids"]
+                    if sorted(order) != sorted(slide["metadata"]["slide_id"] for slide in slides):
+                        return 409, {"status": "STRUCTURE_VERSION_CONFLICT"}
+                    slides.sort(key=lambda slide: order.index(slide["metadata"]["slide_id"]))
+                elif operation == "update_slide_settings":
+                    slide_by_id(arguments["slide_id"])["metadata"].update(arguments["patch"])
+                elif operation == "update_deck_settings":
+                    changes.update(arguments["patch"])
+                else:
+                    return 400, {"status": "INVALID_REQUEST"}
+                changes["slides"] = slides
+                seat.client.update_draft(deck_id, changes)
+            except StopIteration:
+                return 404, {"status": "NOT_FOUND"}
+            except (ValueError, KeyError, TypeError) as error:
+                return 400, {"status": "INVALID_ELEMENT", "detail": _first_error(error)}
+        self._draft_revision(seat, deck_id, bump=True)
+        if operation == "update_deck_settings" or operation in {"create_slide", "delete_slide"}:
+            self._publish_drafts(seat)
+        threading.Thread(target=self.refresh_watch, args=(seat.seat_id,), daemon=True).start()
+        return 200, result
+
+    def publish_draft(self, seat_id: str, deck_id: object) -> tuple[int, dict]:
+        """Publish a draft through authenticated Raft publication; needs the seat online."""
+
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        try:
+            deck_id = str(UUID(str(deck_id)))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        with seat.lock:
+            if seat.user is None or seat.client is None:
+                return 401, {"status": "NOT_SIGNED_IN"}
+            online, client = seat.online, seat.client
+        if not online:
+            return 409, {"status": "PUBLISH_NEEDS_ONLINE"}
+        draft = self._load_draft(seat, deck_id)
+        if draft is None:
+            return 404, {"status": "NOT_FOUND"}
+        if self.cluster.nodes() is None:
+            return 200, {"status": "CLUSTER_NOT_RUNNING"}
+        request_id = f"ui-{seat_id}-publish-{uuid4()}"
+        response = self._retry(lambda: client.publish_draft(deck_id, request_id))
         status = self._outcome(response)
-        if status != "PUBLISHED":
-            return code, {"status": status}
-        self.list_decks(seat_id)
-        return 200, {"status": "PUBLISHED", "deck": {"deck_id": deck_id, "name": name.strip()}}
+        if status in {"PUBLISHED", "DECK_ALREADY_PUBLISHED"}:
+            archive = seat.directory / "drafts" / "published"
+            archive.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._draft_file(seat, deck_id).replace(archive / f"{deck_id}.json")
+            with seat.lock:
+                seat.draft_revisions.pop(deck_id, None)
+                if seat.watch is not None and seat.watch["deck_id"] == deck_id:
+                    seat.snapshots = {}  # it is a shared deck now: read it from the leader
+            self._publish_drafts(seat)
+            self.list_decks(seat_id)
+            threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
+        return 200, {"status": status, "deck": {"deck_id": deck_id, "name": draft["metadata"]["name"]}}
 
     # -- offline switch (spec decision 18) -------------------------------------
 
@@ -610,10 +799,11 @@ class Gateway:
                 seat.snapshots = {}
             watch = seat.watch
         if watch is not None:
-            # Load this account's journal for the deck so its history and queue show at once.
-            with seat.edit_lock:
-                journal = self._journal(seat, deck)
-            self._publish_journal(seat, deck, journal)
+            if self._load_draft(seat, deck) is None:
+                # Load this account's journal for the deck so its history and queue show at once.
+                with seat.edit_lock:
+                    journal = self._journal(seat, deck)
+                self._publish_journal(seat, deck, journal)
             threading.Thread(target=self.refresh_watch, args=(seat_id,), daemon=True).start()
         return 200, {"status": "OK", "watch": watch}
 
@@ -721,6 +911,15 @@ class Gateway:
 
         seat = self.seats.get(seat_id)
         if seat is None:
+            return
+        with seat.lock:
+            watching = seat.watch["deck_id"] if seat.watch is not None else None
+        draft = self._load_draft(seat, watching) if watching else None
+        if draft is not None:
+            with seat.lock:
+                watch = dict(seat.watch) if seat.watch is not None else None
+            if watch is not None and watch["deck_id"] == watching:
+                self._serve_draft(seat, watch, draft)  # private draft: local, never the cluster
             return
         if not seat.online:
             self._serve_cached(seat)  # offline: the local copy, no protected reads
@@ -904,6 +1103,9 @@ class Gateway:
         with seat.lock:
             if seat.user is None or seat.client is None:
                 return 401, {"status": "NOT_SIGNED_IN"}
+        if self._load_draft(seat, deck_id) is not None:
+            return self._edit_draft(seat, deck_id, operation, arguments)
+        with seat.lock:
             watching = seat.watch is not None and seat.watch["deck_id"] == deck_id
             deck, slide = seat.snapshots.get("deck"), seat.snapshots.get("slide")
             online = seat.online
@@ -1172,6 +1374,8 @@ def _mutation_route(method: str, rest: list[str]) -> Route | None:
             return lambda g, seat, b: g.set_watch(seat, b.get("deck_id"), b.get("slide_id"))
         case ("POST", ["decks"]):
             return lambda g, seat, b: g.create_deck(seat, b.get("name"))
+        case ("POST", ["decks", deck, "publish"]):
+            return lambda g, seat, b: g.publish_draft(seat, deck)
         case ("PATCH", ["decks", deck, "settings"]):
             return lambda g, seat, b: g.update_deck_settings(seat, deck, b)
         case ("POST", ["decks", deck, "slides"]):
@@ -1307,6 +1511,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                 self._send_event({"type": "cluster", "data": public(gateway.last_cluster())})
                 if seat.decks is not None:
                     self._send_event({"type": "decks", "data": public(seat.decks)})
+                if seat.drafts is not None:
+                    self._send_event({"type": "drafts", "data": public(seat.drafts)})
                 for event_type in WATCH_EVENTS:
                     snapshot = seat.snapshots.get(event_type)
                     if snapshot is not None:
