@@ -25,6 +25,8 @@ if str(ROOT / "scenarios") not in sys.path:
 
 SCENARIOS = (
     "stage_f_sharing", "stage_f_partition", "stage_f_failover", "stage_f_legacy",
+    # Stage G reuses the Stage F clean-cluster and v3-fence setup.
+    "stage_g_deck_listing",
 )
 UPGRADE_SCENARIOS = {"stage_f_legacy"}
 # Completed Stage E release on master (PR #52); the Stage F specification baseline.
@@ -51,11 +53,15 @@ def run_scenario(name: str) -> None:
         raise ValueError(name)
     if (ROOT / "run").exists():
         raise RuntimeError("run/ already exists; preserve or archive it before starting a clean scenario")
-    env = {key: value for key, value in os.environ.items() if key != "STAGE_F_ALL_VOTERS_READY"}
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"STAGE_F_ALL_VOTERS_READY", "AUTH_CATALOG_PATH"}}
     legacy = None
     if name in UPGRADE_SCENARIOS:
         legacy = prepare_legacy_binaries()
         env["STAGE_F_LEGACY_BINARIES"] = str(legacy)
+        # The upgraded replicas must keep the catalog the Stage E cluster activated;
+        # the current tree's catalog gained the Stage G Santiago account.
+        env["AUTH_CATALOG_PATH"] = str(legacy / "fixtures" / "auth" / "catalog-v1.json")
     else:
         env["STAGE_F_ALL_VOTERS_READY"] = "1"
     started = False

@@ -72,6 +72,21 @@ class AuthCatalogTests(unittest.TestCase):
         serialized = repr(initial_auth_state(first, enforced_from_index=1)).lower()
         self.assertNotIn("sofia-classroom-1", serialized)
 
+    def test_operator_override_loads_an_earlier_activated_catalog(self) -> None:
+        current = load_account_catalog()
+        earlier = current.model_dump(mode="json")
+        earlier["users"] = [user for user in earlier["users"]
+                            if user["profile"]["email"] != "santiago@example.test"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "catalog-v1.json"
+            path.write_text(json.dumps(earlier), encoding="utf-8")
+            from unittest.mock import patch
+            with patch.dict("os.environ", {"AUTH_CATALOG_PATH": str(path)}):
+                overridden = load_account_catalog()
+        self.assertEqual(len(overridden.users), len(current.users) - 1)
+        self.assertNotEqual(catalog_fingerprint(overridden), catalog_fingerprint(current))
+        self.assertEqual(load_account_catalog().model_dump(), current.model_dump())
+
     def test_catalog_and_auth_dtos_reject_malformed_identity_data(self) -> None:
         catalog = load_account_catalog()
         raw = catalog.model_dump(mode="json")

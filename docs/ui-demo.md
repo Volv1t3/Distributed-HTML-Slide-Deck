@@ -28,3 +28,8 @@ clean cluster:
 python3 cluster.py down
 python3 cluster.py up --local
 ```
+
+To upgrade an existing cluster in place instead (as the Stage F legacy
+upgrade scenario does), start the upgraded replicas with
+`AUTH_CATALOG_PATH` pointing at the catalog that cluster originally
+activated. That cluster then keeps its earlier accounts and has no Santiago.
