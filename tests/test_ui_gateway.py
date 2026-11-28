@@ -888,6 +888,18 @@ class OfflineTests(EditingFixture):
         self.assertEqual(created["status"], "PENDING_SYNC")
         self.assertEqual(self.all_calls("a")[before:], [], "nothing reached the cluster while offline")
 
+    def test_re_opening_the_open_deck_re_sends_its_view_online_and_offline(self) -> None:
+        self.gateway.refresh_watch("a")
+        self.drain_types()
+        for online in (True, False):
+            self.gateway.set_online("a", online)
+            self.drain_types()
+            self.gateway.set_watch("a", self.deck_id)  # same deck, same slide
+            time.sleep(0.3)
+            types = self.drain_types()
+            for event_type in ("deck", "slide", "locks"):
+                self.assertIn(event_type, types, (online, types))
+
     def test_a_deck_with_no_local_copy_reports_unavailable_offline(self) -> None:
         self.gateway.set_online("a", False)
         self.gateway.seat("a").cache.clear()

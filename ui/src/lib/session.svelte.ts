@@ -70,6 +70,7 @@ export class SeatSession {
 
   /** Open a deck: the gateway starts polling it and streams deck, slide and lock events. */
   open(deckId: string | null): void {
+    if (deckId !== null && deckId === this.state.openDeckId && this.state.deck) return; // already showing it
     this.state = openDeckState(this.state, deckId);
     void api.watch(this.id, deckId);
   }

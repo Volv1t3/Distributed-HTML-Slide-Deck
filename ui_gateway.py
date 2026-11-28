@@ -604,13 +604,10 @@ class Gateway:
             if deck is None:
                 seat.clear_watch()
             else:
-                previous = seat.watch
                 seat.watch = {"deck_id": deck, "slide_id": slide}
-                if previous is None or previous["deck_id"] != deck:
-                    seat.snapshots = {}
-                elif previous["slide_id"] != slide:
-                    seat.snapshots.pop("slide", None)
-                    seat.snapshots.pop("locks", None)
+                # Every watch request asks for a fresh view, even of the same deck and
+                # slide: forget what was sent so the next refresh re-sends everything.
+                seat.snapshots = {}
             watch = seat.watch
         if watch is not None:
             # Load this account's journal for the deck so its history and queue show at once.
