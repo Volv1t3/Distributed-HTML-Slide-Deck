@@ -1,8 +1,8 @@
 import { api, editApi, eventsUrl } from "./api";
 import { describeEdit, describeStatus } from "./messages";
-import { expectedVersion } from "./pending";
+import { expectedVersion, expectedDeckVersion, overlayElements } from "./pending";
 import {
-  applySeatEvent, currentSlideId, initialSeatState, isOpenDraft, openDeckState, selectedElement,
+  applySeatEvent, currentSlideId, visibleSlide, initialSeatState, isOpenDraft, openDeckState,
   selectElementState, selectSlideState, type SeatState,
 } from "./seatState";
 import type { ActivityEntry, ClusterView, EditResult, GatewayEvent, SeatId, SeatView } from "./types";
@@ -128,13 +128,13 @@ export class SeatSession {
     return this.state.seat.online !== false;
   }
 
-  /** Take the element's lock; editing starts only once the cluster grants it. */
+  /** Select locally offline; online editing requires a committed lock grant. */
   async select(elementId: string): Promise<void> {
     const edits = this.#edits();
     if (!edits || this.state.selectedElementId === elementId) return;
     await this.deselect();
-    if (isOpenDraft(this.state)) {
-      this.state = selectElementState(this.state, elementId); // no lock to take in a draft
+    if (isOpenDraft(this.state) || !this.online) {
+      this.state = selectElementState(this.state, elementId); // local selection does not claim lock authority
       return;
     }
     const result = await this.#run(edits.acquire(elementId), true);
@@ -148,7 +148,7 @@ export class SeatSession {
     const id = this.state.selectedElementId;
     if (!edits || id === null) return;
     this.state = selectElementState(this.state, null);
-    if (isOpenDraft(this.state)) return;
+    if (isOpenDraft(this.state) || !this.online) return;
     const token = this.#myToken(id);
     if (token !== null) await this.#run(edits.release(id, token), true);
   }
@@ -161,17 +161,18 @@ export class SeatSession {
     const result = await this.#run(edits.createElement(slideId, element), true);
     const elementId = result.intention?.element_id ?? (result.element_id as string | undefined);
     // The creator already holds the new element's lock (or, in a draft, needs none).
-    if ((result.status === "CREATED_AND_LOCKED" || result.status === "DRAFT_SAVED") && elementId) {
+    if ((result.status === "CREATED_AND_LOCKED" || result.status === "DRAFT_SAVED" || (!this.online && result.status === "PENDING_SYNC")) && elementId) {
       this.state = selectElementState(this.state, elementId);
     }
   }
 
   async updateSelected(patch: object): Promise<void> {
     const edits = this.#edits();
-    const element = selectedElement(this.state);
+    const element = overlayElements(visibleSlide(this.state)?.slide?.elements ?? [], currentSlideId(this.state), this.state.journal)
+      .find(item => item.element.element_id === this.state.selectedElementId)?.element;
     if (!edits || !element || Object.keys(patch).length === 0) return;
     const token = this.#myToken(element.element_id);
-    if (token === null) {
+    if (token === null && this.online) {
       this.editMessage = { text: describeEdit({ status: "STALE_TOKEN" }), ok: false };
       return;
     }
@@ -181,19 +182,30 @@ export class SeatSession {
 
   async deleteSelected(): Promise<void> {
     const edits = this.#edits();
-    const element = selectedElement(this.state);
+    const element = overlayElements(visibleSlide(this.state)?.slide?.elements ?? [], currentSlideId(this.state), this.state.journal)
+      .find(item => item.element.element_id === this.state.selectedElementId)?.element;
     const token = element ? this.#myToken(element.element_id) : null;
-    if (!edits || !element || token === null) return;
+    if (!edits || !element || (token === null && this.online)) return;
     const expected = expectedVersion(element.element_id, element.version, this.state.journal);
     const result = await this.#run(edits.remove(element.element_id, token, expected));
-    if (result.status === "DELETED") this.state = selectElementState(this.state, null);
+    if (result.status === "DELETED" || (!this.online && result.status === "PENDING_SYNC")) this.state = selectElementState(this.state, null);
   }
 
   async addSlide(): Promise<void> {
     const edits = this.#edits();
     const deck = this.state.deck;
     if (!edits || !deck) return;
-    await this.#run(edits.addSlide(deck.deck_version, currentSlideId(this.state)));
+    const result = await this.#run(edits.addSlide(expectedDeckVersion(deck, this.state.journal), currentSlideId(this.state)));
+    const intention = result.intention;
+    if (result.status === "PENDING_SYNC" && intention?.slide_id) {
+      const journal = this.state.journal ?? {deck_id: deck.deck_id,
+        gate: {suspended:false, requires_explicit_reconciliation:false, last_observed_access:deck.effective_access},
+        intentions: []};
+      if (!journal.intentions.some(i => i.request_id === intention.request_id)) {
+        this.state = {...this.state, journal: {...journal, intentions:[...journal.intentions, intention]}};
+      }
+      this.selectSlide(intention.slide_id);
+    }
   }
 
   async deleteSlide(slideId: string): Promise<void> {
@@ -201,19 +213,19 @@ export class SeatSession {
     const deck = this.state.deck;
     if (!edits || !deck) return;
     await this.deselect();
-    await this.#run(edits.deleteSlide(slideId, deck.deck_version));
+    await this.#run(edits.deleteSlide(slideId, expectedDeckVersion(deck, this.state.journal)));
   }
 
   async reorderSlides(slideIds: string[]): Promise<void> {
     const edits = this.#edits();
     const deck = this.state.deck;
     if (!edits || !deck) return;
-    await this.#run(edits.reorder(slideIds, deck.deck_version));
+    await this.#run(edits.reorder(slideIds, expectedDeckVersion(deck, this.state.journal)));
   }
 
   async saveSlideBackground(background: string): Promise<void> {
     const edits = this.#edits();
-    const slide = this.state.slide?.slide;
+    const slide = visibleSlide(this.state)?.slide;
     if (!edits || !slide) return;
     const version = (slide.metadata as { slide_settings_version?: number }).slide_settings_version ?? 0;
     await this.#run(edits.slideSettings(slide.metadata.slide_id, { background }, version));

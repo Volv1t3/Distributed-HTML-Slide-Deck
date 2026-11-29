@@ -199,6 +199,11 @@ export interface IntentionSummary {
   /** For an unsent update_element: the fields it would change. */
   patch?: Record<string, unknown>;
   expected_version?: number;
+  slide?: Slide;
+  insert_after_slide_id?: string | null;
+  slide_ids?: string[];
+  expected_deck_version?: number;
+  deck_version?: number | null;
 }
 
 export interface JournalView {

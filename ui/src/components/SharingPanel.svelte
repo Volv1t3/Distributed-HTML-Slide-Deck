@@ -4,7 +4,7 @@
   import type { SeatSession } from "../lib/session.svelte";
   import type { Grant } from "../lib/types";
 
-  let { session, deckId }: { session: SeatSession; deckId: string } = $props();
+  let { session, deckId, embedded = false }: { session: SeatSession; deckId: string; embedded?: boolean } = $props();
 
   let grants = $state<Grant[]>([]);
   let version = $state(0);
@@ -55,7 +55,7 @@
     [grant.first_name, grant.last_name].filter(Boolean).join(" ") || grant.email || "Registered account";
 </script>
 
-<details class="sharing" open>
+<details class="sharing" class:embedded open={embedded}>
   <summary class="eyebrow">Sharing <span class="mono count">access v{version}</span></summary>
   <form class="find" onsubmit={find}>
     <label class="field">Share with (exact email)<input type="email" bind:value={email} placeholder="santiago@example.test" required /></label>
@@ -106,8 +106,10 @@
   .who { flex: 1 1 8rem; font-weight: 600; }
   select { border: 1.5px solid var(--rule); border-radius: var(--radius); padding: 0.35rem; background: var(--surface); }
   .message { margin: 0.5rem 0 0; font-size: 0.88rem; }
-  .message.failed { color: var(--danger); }
+  .message.failed { color: var(--danger-ink); }
   .empty { margin: 0.5rem 0 0; color: var(--graphite); font-size: 0.88rem; }
   .danger { background: var(--danger); border-color: var(--danger); }
-  .danger-text { color: var(--danger); border-color: var(--danger); }
+  .danger-text { color: var(--danger-ink); border-color: var(--danger); }
+  .embedded { border: 0; padding: 0; background: none; }
+  .embedded > summary { display: none; }
 </style>

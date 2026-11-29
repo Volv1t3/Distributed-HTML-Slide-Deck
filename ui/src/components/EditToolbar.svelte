@@ -1,5 +1,6 @@
 <script lang="ts">
   import { moveSlide, newElement, type NewElementKind } from "../lib/editing";
+  import { projectedSlideIds } from "../lib/pending";
   import { currentSlideId } from "../lib/seatState";
   import type { SeatSession } from "../lib/session.svelte";
 
@@ -7,7 +8,8 @@
 
   const deck = $derived(session.state.deck);
   const slideId = $derived(currentSlideId(session.state));
-  const index = $derived(deck && slideId ? deck.slide_ids.indexOf(slideId) : -1);
+  const ids = $derived(deck ? projectedSlideIds(deck, session.state.journal) : []);
+  const index = $derived(slideId ? ids.indexOf(slideId) : -1);
   let confirmDelete = $state(false);
 
   const kinds: { kind: NewElementKind; label: string }[] = [
@@ -23,7 +25,7 @@
 
   function move(direction: -1 | 1): void {
     if (!deck || !slideId) return;
-    const order = moveSlide(deck.slide_ids, slideId, direction);
+    const order = moveSlide(ids, slideId, direction);
     if (order) void session.reorderSlides(order);
   }
 
@@ -47,7 +49,7 @@
     <button
       type="button"
       class="tool"
-      disabled={session.busy || index < 0 || index >= (deck?.slide_ids.length ?? 0) - 1}
+      disabled={session.busy || index < 0 || index >= ids.length - 1}
       onclick={() => move(1)}>Move right</button
     >
     {#if confirmDelete}
@@ -57,7 +59,7 @@
       <button
         type="button"
         class="tool danger-text"
-        disabled={session.busy || !slideId || (deck?.slide_ids.length ?? 0) <= 1}
+        disabled={session.busy || !slideId || ids.length <= 1}
         onclick={() => (confirmDelete = true)}>Delete slide</button
       >
     {/if}
@@ -66,11 +68,13 @@
 
 <style>
   .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem 1.25rem; }
-  .group { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+  .group { display: flex; flex-wrap: wrap; align-content: start; align-items: center; gap: 0.5rem; padding-right: 1.25rem; border-right: 1px solid var(--rule); }
+  .group:last-child { border-right: 0; }
+  .group > .eyebrow { flex-basis: 100%; margin-bottom: 0.25rem; }
   .tool {
-    padding: 0.3rem 0.65rem;
+    padding: 0.55rem 0.85rem;
     border: 1.5px solid var(--rule);
-    border-radius: 4px;
+    border-radius: 0;
     background: var(--surface);
     font-size: 0.85rem;
     cursor: pointer;
@@ -78,5 +82,5 @@
   .tool:hover:not(:disabled) { border-color: var(--ink); }
   .tool:disabled { opacity: 0.45; cursor: not-allowed; }
   .danger { background: var(--danger); border-color: var(--danger); color: var(--surface); }
-  .danger-text { color: var(--danger); }
+  .danger-text { color: var(--danger-ink); }
 </style>

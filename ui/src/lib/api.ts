@@ -49,9 +49,9 @@ export function editApi(seat: SeatId, deck: string) {
     acquire: (element: string) => edit("POST", `/elements/${element}/lock`, {}),
     release: (element: string, fencingToken: number) =>
       edit("DELETE", `/elements/${element}/lock`, { fencing_token: fencingToken }),
-    update: (element: string, patch: object, fencingToken: number, expectedVersion: number) =>
+    update: (element: string, patch: object, fencingToken: number | null, expectedVersion: number) =>
       edit("PATCH", `/elements/${element}`, { patch, fencing_token: fencingToken, expected_version: expectedVersion }),
-    remove: (element: string, fencingToken: number, expectedVersion: number) =>
+    remove: (element: string, fencingToken: number | null, expectedVersion: number) =>
       edit("DELETE", `/elements/${element}`, { fencing_token: fencingToken, expected_version: expectedVersion }),
     addSlide: (expectedDeckVersion: number, afterSlide: string | null) =>
       edit("POST", "/slides", { expected_deck_version: expectedDeckVersion, insert_after_slide_id: afterSlide }),

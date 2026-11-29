@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { visibleSlide } from "../lib/seatState";
   import { diffPatch, fromColorInput, toColorInput } from "../lib/editing";
   import type { SeatSession } from "../lib/session.svelte";
 
-  let { session }: { session: SeatSession } = $props();
+  let { session, embedded = false }: { session: SeatSession; embedded?: boolean } = $props();
 
   const deck = $derived(session.state.deck);
-  const slide = $derived(session.state.slide?.slide ?? null);
+  const slide = $derived(visibleSlide(session.state)?.slide ?? null);
   let name = $state("");
   let widthPx = $state(1280);
   let heightPx = $state(720);
@@ -39,7 +40,7 @@
   }
 </script>
 
-<details class="settings">
+<details class="settings" class:embedded open={embedded}>
   <summary class="eyebrow">Deck and slide settings</summary>
   <form class="row" onsubmit={saveDeck}>
     <label class="field name">Deck name<input bind:value={name} required maxlength="120" /></label>
@@ -62,4 +63,6 @@
   .name { flex: 1 1 12rem; }
   .field input[type="number"] { width: 6.5rem; }
   .field input[type="color"] { padding: 0.15rem; height: 2.3rem; width: 4rem; }
+  .embedded { border: 0; padding: 0; background: none; }
+  .embedded > summary { display: none; }
 </style>

@@ -1,95 +1,158 @@
-/* Design tokens: a cool, projector-legible page. Amber is reserved for the
-   Raft leader; account colours follow the person, not the seat. */
+@font-face {
+  font-family: "Zegoe";
+  src: url("/fonts/ZegoeUI_L.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 300;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Zegoe";
+  src: url("/fonts/ZegoeUI.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Zegoe";
+  src: url("/fonts/ZegoeUI_SB.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 600 900;
+  font-display: swap;
+}
+
 :root {
-  --paper: #eef1f4;
-  --surface: #ffffff;
-  --ink: #14202b;
-  --graphite: #5b6b78;
-  --rule: #c9d2da;
-  --santiago: #1f5bd6;
-  --sofia: #c2368a;
-  --signal: #e0a100;
-  --danger: #b3361c;
+  /* Colour. Accents are fills (tiles, bars) with white text; the -ink variants are
+     their text colours. Every text colour here passes WCAG AA (4.5:1) against the
+     darkest patch of the silk background. */
+  --paper: #f0eadf;
+  --surface: #fffffff0;        /* content panels: near-opaque, Metro is flat */
+  --surface-quiet: #ffffffb8;  /* tiles' resting face over the silk */
+  --ink: #151515;
+  --graphite: #46444b;         /* Metro "subtle" text: 5.3:1 worst case */
+  --rule: #1a1a1a30;
+  --santiago: #2b4eff;         /* fill; white on it 5.8:1 */
+  --santiago-ink: #1c34c4;     /* text; 5.0:1 */
+  --sofia: #d52191;            /* fill; white on it 4.7:1 */
+  --sofia-ink: #8c0f58;        /* text; 5.0:1 */
+  --signal: #ee9a00;           /* leader marker fill; ink on it 8.1:1 */
+  --signal-ink: #6a4100;
+  --danger: #b52631;           /* fill; white on it 6.4:1 */
+  --danger-ink: #8e1c25;
+  --display: "Zegoe", "Segoe UI", "Selawik", sans-serif;
+  --body: "Zegoe", "Segoe UI", "Selawik", sans-serif;
 
-  --display: "Archivo Variable", "Archivo", system-ui, sans-serif;
-  --body: "Archivo Variable", "Archivo", system-ui, sans-serif;
-  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", monospace;
+  /* Metro type ramp (Windows Phone 7 / Zune): light for large, regular for reading. */
+  --type-hub: 300 4.5rem/1 var(--display);        /* 72: panorama title */
+  --type-pivot: 300 2.625rem/1.05 var(--display); /* 42: pivot and page headers */
+  --type-title: 300 1.625rem/1.15 var(--display); /* 26: section titles */
+  --type-item: 400 1.25rem/1.25 var(--body);      /* 20: list items, menu entries */
+  --type-body: 400 0.9375rem/1.4 var(--body);     /* 15: reading text */
+  --type-caption: 400 0.75rem/1.35 var(--body);   /* 12: metadata */
+  --tight: -0.02em;
 
-  --radius: 6px;
+  /* Metro spacing: 24px page margin, 12px gutter between tiles. */
+  --margin: 1.5rem;
+  --gutter: 0.75rem;
+  --mono: "IBM Plex Mono", ui-monospace, monospace;
+  --radius: 0;
   font-family: var(--body);
-  font-stretch: 100%;
+  font-weight: 400;
   color: var(--ink);
   background: var(--paper);
-  line-height: 1.45;
+  line-height: 1.35;
   -webkit-font-smoothing: antialiased;
 }
 
 * { box-sizing: border-box; }
 body { margin: 0; min-height: 100vh; }
-button, input { font: inherit; color: inherit; }
-
-:focus-visible {
-  outline: 3px solid var(--ink);
-  outline-offset: 2px;
+body::before {
+  content: "";
+  position: fixed;
+  inset: -15%;
+  z-index: -1;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 78% 24%, #e6a1d099 0, transparent 36%),
+    radial-gradient(ellipse at 18% 75%, #a3afffb3 0, transparent 42%),
+    linear-gradient(135deg, #f0ead8 15%, #f7eff0 58%, #dadfff 100%);
+  background-size: 110% 110%;
+  animation: silk-drift 24s ease-in-out infinite alternate;
 }
+@keyframes silk-drift { to { transform: translate3d(-2%, 2%, 0) scale(1.04); } }
 
-.tone-santiago { --tone: var(--santiago); }
-.tone-sofia { --tone: var(--sofia); }
-.tone-neutral { --tone: var(--graphite); }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; }
+a { color: inherit; text-underline-offset: 0.22em; }
+:focus-visible { outline: 3px solid var(--santiago); outline-offset: 3px; }
 
-.display {
-  font-family: var(--display);
-  font-stretch: 125%;
-  font-weight: 760;
-  letter-spacing: -0.01em;
-}
-
+.tone-santiago { --tone: var(--santiago); --tone-ink: var(--santiago-ink); }
+.tone-sofia { --tone: var(--sofia); --tone-ink: var(--sofia-ink); }
+.tone-neutral { --tone: var(--graphite); --tone-ink: var(--graphite); }
+:focus-visible { outline-color: var(--tone-ink, var(--santiago-ink)); }
+.display { font-family: var(--display); font-weight: 300; letter-spacing: -0.035em; }
+/* Metro section label: lowercase, semibold, subtle (no tracked-out caps). */
 .eyebrow {
-  font-family: var(--display);
-  font-stretch: 112%;
-  font-size: 0.72rem;
-  font-weight: 650;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font: var(--type-caption);
+  font-weight: 600;
   color: var(--graphite);
+  text-transform: lowercase;
 }
-
 .mono { font-family: var(--mono); font-feature-settings: "zero" 1; }
 
+/* Metro buttons: square, 2px border, no lift; pressing inverts. Primary is filled. */
 .button {
-  border: 1.5px solid var(--ink);
+  border: 2px solid var(--ink);
   background: var(--ink);
-  color: var(--surface);
-  border-radius: var(--radius);
-  padding: 0.5rem 0.95rem;
+  color: white;
+  border-radius: 0;
+  padding: 0.45rem 1rem;
+  font: var(--type-body);
   font-weight: 600;
-  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
-.button:disabled { opacity: 0.5; cursor: progress; }
+.button:hover:not(:disabled) { background: var(--tone, var(--santiago)); border-color: var(--tone, var(--santiago)); }
+.button:active:not(:disabled) { background: white; color: var(--ink); border-color: var(--ink); }
+.button:disabled { opacity: 0.45; }
 .button.quiet { background: transparent; color: var(--ink); }
+.button.quiet:hover:not(:disabled) { color: white; }
 
-.field {
-  display: grid;
-  gap: 0.25rem;
-  font-size: 0.85rem;
-  color: var(--graphite);
+/* Metro pivot: large lowercase headers; the current one in ink, the rest subtle. */
+/* The padding (and matching negative margin) leaves room for focus rings, which a
+   horizontal scroll container would otherwise clip. */
+.pivot { display: flex; gap: 0 1.5rem; overflow-x: auto; scrollbar-width: none; padding: 0.4rem; margin: -0.4rem; }
+.pivot > * {
+  flex: none; border: 0; padding: 0; background: none; color: var(--graphite);
+  font: var(--type-title); letter-spacing: var(--tight); text-decoration: none; white-space: nowrap;
 }
-.field input {
-  border: 1.5px solid var(--rule);
-  border-radius: var(--radius);
-  background: var(--surface);
+.pivot > :is([aria-selected="true"], [aria-current]) { color: var(--ink); }
+.pivot > :hover { color: var(--ink); }
+
+/* Metro "turnstile" entrance: content slides in from the right, staggered. Movement
+   only, never opacity: content stays visible even if the animation never runs. */
+.enter > * { animation: enter 320ms cubic-bezier(0.1, 0.9, 0.2, 1) backwards; }
+.enter > :nth-child(2) { animation-delay: 40ms; }
+.enter > :nth-child(3) { animation-delay: 80ms; }
+.enter > :nth-child(4) { animation-delay: 120ms; }
+.enter > :nth-child(n + 5) { animation-delay: 160ms; }
+@keyframes enter { from { transform: translateX(2.5rem); } }
+
+.field { display: grid; gap: 0.3rem; font-size: 0.9rem; color: var(--ink); }
+.field input, .field select, .field textarea {
+  border: 1px solid #1a1a1a72;
+  border-radius: 0;
+  background: #fffdf6d9;
   padding: 0.5rem 0.65rem;
   color: var(--ink);
-  font-size: 0.95rem;
+  min-width: 0;
 }
 .field input:focus-visible { border-color: var(--ink); outline-offset: 0; }
-
-.error {
-  margin: 0;
-  color: var(--danger);
-  font-size: 0.9rem;
-}
+.error { margin: 0; color: var(--danger-ink); font: var(--type-body); }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation: none !important; transition: none !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
+
+/* Zune interface copy is consistently lowercase; authored slide content keeps its own case. */
+:root .pane :is(h1, h2, h3, p, a, button, label, summary, th, td, .eyebrow, .badge, .role, .hint, .cluster-label, .done) { text-transform: lowercase; }
+.pane .canvas :is(*) { text-transform: none; }

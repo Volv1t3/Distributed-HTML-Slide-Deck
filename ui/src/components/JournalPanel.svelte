@@ -2,7 +2,7 @@
   import type { SeatSession } from "../lib/session.svelte";
   import type { IntentionSummary, Lifecycle } from "../lib/types";
 
-  let { session }: { session: SeatSession } = $props();
+  let { session, embedded = false }: { session: SeatSession; embedded?: boolean } = $props();
 
   const journal = $derived(session.state.journal);
   const intentions = $derived([...(journal?.intentions ?? [])].reverse());
@@ -20,6 +20,7 @@
   };
 
   function gateText(): string {
+    if (!session.online) return "offline · intentions stay on this seat until you go online";
     if (!journal) return "";
     const { suspended, requires_explicit_reconciliation, last_observed_access } = journal.gate;
     if (requires_explicit_reconciliation) return "Paused: access changed, so queued edits need review before sending.";
@@ -35,7 +36,7 @@
   }
 </script>
 
-<details class="journal" open={waiting > 0}>
+<details class="journal" class:embedded open={embedded || waiting > 0}>
   <summary>
     <span class="eyebrow">Journal</span>
     <span class="mono count">{intentions.length} intention{intentions.length === 1 ? "" : "s"}{#if waiting} · {waiting} waiting{/if}</span>
@@ -67,7 +68,7 @@
   summary { cursor: pointer; display: flex; gap: 0.6rem; align-items: baseline; }
   .count { font-size: 0.75rem; color: var(--graphite); }
   .gate { margin: 0.5rem 0; font-size: 0.85rem; }
-  .gate.paused { color: var(--danger); }
+  .gate.paused { color: var(--danger-ink); }
   .empty { margin: 0.5rem 0 0.2rem; font-size: 0.85rem; color: var(--graphite); }
   ol { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; max-height: 14rem; overflow: auto; }
   li {
@@ -93,8 +94,10 @@
     border-radius: 3px;
     border: 1.5px solid currentColor;
   }
-  .pending_sync, .in_flight { color: var(--signal); }
+  .pending_sync, .in_flight { color: var(--signal-ink); }
   .committed { color: var(--ink); }
-  .rejected_final, .needs_manual_reconciliation { color: var(--danger); }
+  .rejected_final, .needs_manual_reconciliation { color: var(--danger-ink); }
   .superseded { color: var(--graphite); }
+  .embedded { border: 0; padding: 0; background: none; }
+  .embedded > summary { display: none; }
 </style>
