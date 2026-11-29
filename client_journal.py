@@ -758,7 +758,7 @@ class ClientIntentionOutbox:
                 dependencies.append(intention.request_id)
             if scope.slide_id is not None and intention.operation == "create_slide" and other.slide_id == scope.slide_id:
                 dependencies.append(intention.request_id)
-            if scope.element_id is not None and intention.operation == "create_element" and other.element_id == scope.element_id:
+            if scope.element_id is not None and intention.operation in {"create_element", "acquire_lock"} and other.element_id == scope.element_id:
                 dependencies.append(intention.request_id)
         return tuple(dict.fromkeys(dependencies))
 
@@ -839,20 +839,35 @@ class ClientIntentionOutbox:
         changed = False
         for dependency in intention.dependencies:
             creator = self._intentions[dependency]
-            if creator.operation != "create_element":
+            if creator.operation not in {"create_element", "acquire_lock"}:
                 continue
-            created = creator.arguments.get("element", {}).get("element_id")
+            if creator.operation == "acquire_lock" and intention.arguments.get("fencing_token") is not None:
+                continue
+            created = (creator.arguments.get("element_id") if creator.operation == "acquire_lock"
+                       else creator.arguments.get("element", {}).get("element_id"))
             if created != element_id:
                 continue
             value = (creator.result or {}).get("value", {})
             fencing_token = value.get("fencing_token")
             element_version = value.get("element_version")
             if not isinstance(fencing_token, int):
+                if creator.operation == "acquire_lock" and creator.lifecycle in TERMINAL_LIFECYCLES:
+                    self._transition(intention, Lifecycle.NEEDS_MANUAL_RECONCILIATION,
+                                     reason="offline edit requires a successful lock acquisition")
                 return False
             if intention.arguments.get("fencing_token") != fencing_token:
                 intention.arguments["fencing_token"] = fencing_token
                 changed = True
-            if intention.operation in {"update_element", "delete_element"} and isinstance(element_version, int):
+            if creator.operation == "create_element" and intention.operation in {"update_element", "delete_element"} and isinstance(element_version, int):
+                # Successive edits queued behind the same offline creation each
+                # advance its version. Keep their order without rebasing conflicts.
+                for earlier in self._intentions.values():
+                    if earlier.request_id == intention.request_id:
+                        break
+                    if (earlier.operation == "update_element" and earlier.lifecycle is Lifecycle.COMMITTED
+                            and earlier.arguments.get("element_id") == element_id
+                            and creator.request_id in earlier.dependencies):
+                        element_version += 1
                 if intention.arguments.get("expected_version") != element_version:
                     intention.arguments["expected_version"] = element_version
                     changed = True

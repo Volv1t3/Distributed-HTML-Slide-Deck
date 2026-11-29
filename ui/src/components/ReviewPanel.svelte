@@ -100,12 +100,12 @@
   .note { margin: 0; font-size: 0.85rem; color: var(--graphite); }
   .item { border-top: 1px solid var(--rule); padding-top: 0.5rem; display: grid; gap: 0.4rem; }
   .line { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: baseline; }
-  .why { font-size: 0.82rem; color: var(--danger); }
+  .why { font-size: 0.82rem; color: var(--danger-ink); }
   .id { font-size: 0.72rem; color: var(--graphite); margin-left: auto; }
   .diff { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
   pre { margin: 0.2rem 0 0; font-family: var(--mono); font-size: 0.72rem; white-space: pre-wrap; background: var(--paper); padding: 0.4rem; border-radius: 4px; max-height: 9rem; overflow: auto; }
   .actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
   .message { margin: 0; font-size: 0.88rem; }
-  .message.failed { color: var(--danger); }
-  .danger-text { color: var(--danger); border-color: var(--danger); }
+  .message.failed { color: var(--danger-ink); }
+  .danger-text { color: var(--danger-ink); border-color: var(--danger); }
 </style>

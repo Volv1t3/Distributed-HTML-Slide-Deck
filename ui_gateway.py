@@ -550,6 +550,55 @@ class Gateway:
             self.events.publish("decks", body, seat_id=seat_id)
         return 200, body
 
+    def deck_thumbnail(self, seat_id: str, deck_id: str) -> tuple[int, dict]:
+        """Read a first slide without changing the seat's watch or taking locks."""
+        seat = self.seats.get(seat_id)
+        if seat is None:
+            return 404, {"status": "UNKNOWN_SEAT"}
+        try:
+            deck_id = str(UUID(deck_id))
+        except ValueError:
+            return 400, {"status": "INVALID_REQUEST"}
+        with seat.lock:
+            if seat.user is None:
+                return 401, {"status": "NOT_SIGNED_IN"}
+            user_id = seat.user["user_id"]
+            online = seat.online
+        draft = self._load_draft(seat, deck_id)
+        if draft is not None:
+            metadata = draft["metadata"]
+            slide = deepcopy(draft["slides"][0]) if draft["slides"] else None
+        elif not online:
+            with seat.lock:
+                entry = seat.cache.get(deck_id, {})
+                deck = entry.get("deck")
+                first = deck["slide_ids"][0] if deck and deck["slide_ids"] else None
+                saved = entry.get("slides", {}).get(first)
+                if not deck or not saved:
+                    return 404, {"status": "PREVIEW_UNAVAILABLE"}
+                metadata, slide = deck, deepcopy(saved["slide"])
+        else:
+            _, response, _ = self._signed_in_call(seat_id, "get_deck_preview", {"deck_id": deck_id}, quiet=True)
+            if self._outcome(response) != "OK":
+                return 403, {"status": self._outcome(response)}
+            preview = response["result"]
+            metadata = preview["metadata"]
+            slide = None
+            if preview["slide_ids"]:
+                _, response, _ = self._signed_in_call(seat_id, "get_slide",
+                    {"deck_id": deck_id, "slide_id": preview["slide_ids"][0]}, quiet=True)
+                if self._outcome(response) != "OK":
+                    return 403, {"status": self._outcome(response)}
+                slide = response["result"]["slide"]
+        with seat.lock:
+            if seat.user is None or seat.user["user_id"] != user_id:
+                return 401, {"status": "NOT_SIGNED_IN"}
+        if slide is not None:
+            slide["elements"].sort(key=lambda e: (e["configuration"].get("z_index", 0),
+                                                  e.get("creation_sequence", 0)))
+        return 200, {"status": "OK", "deck_id": deck_id,
+                     "width_px": metadata["width_px"], "height_px": metadata["height_px"], "slide": slide}
+
     def create_deck(self, seat_id: str, name: object) -> tuple[int, dict]:
         """Create a private local draft (ADR-012) owned by the seat's account, online or offline.
 
@@ -1471,6 +1520,21 @@ class Gateway:
             try:
                 if online:
                     self._ensure_permission(journal)
+                if operation in {"update_element", "delete_element", "release_lock"} and arguments.get("fencing_token") is None:
+                    if online:
+                        return 409, {"status": "STALE_TOKEN"}
+                    # Selection is local offline. Record an acquisition prerequisite only
+                    # when an edit is saved; it is not sent until synchronization resumes.
+                    pending = journal.outbox.intentions()
+                    element_id = arguments["element_id"]
+                    has_creator = any(i.operation == "create_element" and
+                        i.arguments.get("element", {}).get("element_id") == element_id and
+                        i.lifecycle is Lifecycle.PENDING_SYNC for i in pending)
+                    has_acquire = any(i.operation == "acquire_lock" and
+                        i.arguments.get("element_id") == element_id and
+                        i.lifecycle is Lifecycle.PENDING_SYNC for i in pending)
+                    if not has_creator and not has_acquire:
+                        journal.enqueue("acquire_lock", {"deck_id": deck_id, "element_id": element_id})
                 intention = journal.enqueue(operation, {"deck_id": deck_id, **arguments})
             except LocalIntentionRejected as error:
                 return 409, {"status": "LOCAL_REJECTED", "detail": str(error)}
@@ -1572,7 +1636,8 @@ class Gateway:
     def update_element(self, seat_id: str, deck_id: object, element_id: object, body: dict) -> tuple[int, dict]:
         try:
             element = str(UUID(str(element_id)))
-            patch, token, expected = body["patch"], int(body["fencing_token"]), int(body["expected_version"])
+            patch, expected = body["patch"], int(body["expected_version"])
+            token = None if body.get("fencing_token") is None else int(body["fencing_token"])
             if not isinstance(patch, dict) or not patch:
                 raise ValueError("patch must be a non-empty object")
         except (KeyError, TypeError, ValueError):
@@ -1593,7 +1658,7 @@ class Gateway:
         try:
             arguments: dict[str, Any] = {"element_id": str(UUID(str(element_id)))}
             if operation in {"release_lock", "delete_element"}:
-                arguments["fencing_token"] = int(body["fencing_token"])
+                arguments["fencing_token"] = None if body.get("fencing_token") is None else int(body["fencing_token"])
             if operation == "delete_element":
                 arguments["expected_version"] = int(body["expected_version"])
         except (KeyError, TypeError, ValueError):
@@ -1692,9 +1757,18 @@ def _intention_summary(intention: Intention) -> dict:
     # What an unsent edit would change, so the UI can draw it over committed state.
     if intention.operation == "create_element":
         summary["element"] = arguments.get("element")
-    elif intention.operation == "update_element":
+    elif intention.operation == "create_slide":
+        summary["slide"] = arguments.get("slide")
+        summary["slide_id"] = (arguments.get("slide") or {}).get("metadata", {}).get("slide_id")
+        summary["insert_after_slide_id"] = arguments.get("insert_after_slide_id")
+    elif intention.operation == "reorder_slides":
+        summary["slide_ids"] = arguments.get("slide_ids")
+    elif intention.operation in {"update_slide_settings", "update_element"}:
         summary["patch"] = arguments.get("patch")
         summary["expected_version"] = arguments.get("expected_version")
+    if intention.operation in {"create_slide", "delete_slide", "reorder_slides"}:
+        summary["expected_deck_version"] = arguments.get("expected_deck_version")
+        summary["deck_version"] = ((intention.result or {}).get("value") or {}).get("deck_version")
     return summary
 
 
@@ -1832,6 +1906,8 @@ def make_handler(gateway: Gateway, static_dir: Path) -> type[BaseHTTPRequestHand
                         return self._events(seat)
                     if parts[3:] == ["decks"]:
                         return self._json(*gateway.list_decks(seat.seat_id))
+                    if len(parts) == 6 and parts[3] == "decks" and parts[5] == "thumbnail":
+                        return self._json(*gateway.deck_thumbnail(seat.seat_id, parts[4]))
                     if len(parts) == 6 and parts[3] == "decks" and parts[5] == "access":
                         return self._json(*gateway.access_state(seat.seat_id, parts[4]))
                     if len(parts) == 6 and parts[3] == "decks" and parts[5] == "journal":

@@ -8,7 +8,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
-    "test": "vitest run"
+    "test:preview-reactivity": "node --conditions=browser scripts/check-preview-reactivity.mjs",
+    "test": "vitest run",
+    "check:contrast": "node scripts/check-contrast.mjs"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.1",

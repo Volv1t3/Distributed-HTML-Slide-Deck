@@ -624,6 +624,35 @@ class WatchTests(GatewayTestBase):
         self.assertEqual((code, body["status"]), (200, "OK"))
         time.sleep(0.2)  # the immediate refresh thread
 
+    def test_thumbnail_reads_first_slide_without_changing_watch(self) -> None:
+        seat = self.gateway.seat("a")
+        original = seat.watch
+        code, body = self.gateway.deck_thumbnail("a", self.deck_id)
+        self.assertEqual((code, body["status"]), (200, "OK"))
+        self.assertEqual(body["slide"]["metadata"]["slide_id"], self.slide_id)
+        self.assertEqual(body["slide"]["elements"][0]["element_id"], self.element_id)
+        self.assertEqual(seat.watch, original)
+        self.assertFalse(any(op == "acquire_lock" for _, op, _ in seat.client.calls))
+
+    def test_thumbnail_rejects_unshared_deck_and_signed_out_seat(self) -> None:
+        self.assertNotEqual(self.gateway.deck_thumbnail("b", self.deck_id)[1]["status"], "OK")
+        self.gateway.logout("b")
+        self.assertEqual(self.gateway.deck_thumbnail("b", self.deck_id)[0], 401)
+
+    def test_thumbnail_offline_uses_only_saved_copy(self) -> None:
+        self.gateway.set_online("a", False)
+        client = self.gateway.seat("a").client
+        calls = len(client.calls)
+        code, body = self.gateway.deck_thumbnail("a", self.deck_id)
+        self.assertEqual((code, body["status"]), (200, "OK"))
+        self.assertEqual(len(client.calls), calls)
+
+    def test_thumbnail_supports_private_draft(self) -> None:
+        _, created = self.gateway.create_deck("a", "private")
+        code, body = self.gateway.deck_thumbnail("a", created["deck"]["deck_id"])
+        self.assertEqual((code, body["status"]), (200, "OK"))
+        self.assertIsNotNone(body["slide"])
+
     def test_watch_validation(self) -> None:
         self.assertEqual(self.gateway.set_watch("z", self.deck_id)[0], 404)
         self.assertEqual(self.gateway.set_watch("a", "not-a-uuid")[0], 400)
@@ -923,6 +952,67 @@ class OfflineTests(EditingFixture):
     def all_calls(self, seat: str) -> list[str]:
         return [op for _, op, _ in self.gateway.seat(seat).client.calls]
 
+    def test_tokenless_offline_edits_wait_for_lock_and_replay_after_reconnect(self) -> None:
+        element = self.create()["intention"]["element_id"]
+        self.gateway.refresh_watch("a")
+        self.deck["locks"].pop(element)
+        self.gateway.set_online("a", False)
+        before = len(self.all_calls("a"))
+        for x in (4000, 5000):
+            code, body = self.gateway.update_element("a", self.deck_id, element, {
+                "patch": {"x": x}, "fencing_token": None, "expected_version": 1 if x == 4000 else 2})
+            self.assertEqual((code, body["status"]), (200, "PENDING_SYNC"))
+        self.assertEqual(len(self.all_calls("a")), before)
+        pending = self.gateway.journal_state("a", self.deck_id)[1]["intentions"]
+        self.assertEqual([i["operation"] for i in pending][-3:], ["acquire_lock", "update_element", "update_element"])
+        self.gateway.set_online("a", True)
+        time.sleep(0.4)
+        self.gateway.synchronize_journals("a")
+        self.assertEqual(self.deck["slides"][0]["elements"][0]["configuration"]["x"], 5000)
+
+    def test_busy_reconnect_lock_keeps_offline_edit_pending(self) -> None:
+        element = self.create()["intention"]["element_id"]
+        self.gateway.refresh_watch("a")
+        self.gateway.set_online("a", False)
+        _, body = self.gateway.update_element("a", self.deck_id, element, {
+            "patch": {"x": 9000}, "fencing_token": None, "expected_version": 1})
+        self.assertEqual(body["status"], "PENDING_SYNC")
+        self.deck["locks"][element] = {"owner_session": "another-session", "fencing_token": 99}
+        self.gateway.set_online("a", True)
+        time.sleep(0.4)
+        self.gateway.synchronize_journals("a")
+        last = self.gateway.journal_state("a", self.deck_id)[1]["intentions"][-1]
+        self.assertEqual(last["lifecycle"], "PENDING_SYNC")
+        self.assertEqual(last["patch"], {"x": 9000})
+        self.assertNotEqual(self.deck["slides"][0]["elements"][0]["configuration"]["x"], 9000)
+
+    def test_offline_creation_accepts_multiple_followup_edits(self) -> None:
+        self.gateway.set_online("a", False)
+        _, created = self.gateway.create_element("a", self.deck_id, self.slide_id,
+            {"kind": "rectangle", "configuration": RECT})
+        element = created["intention"]["element_id"]
+        for version, x in enumerate((4000, 5000)):
+            code, body = self.gateway.update_element("a", self.deck_id, element, {
+                "patch": {"x": x}, "fencing_token": None, "expected_version": version})
+            self.assertEqual((code, body["status"]), (200, "PENDING_SYNC"))
+        self.gateway.set_online("a", True)
+        time.sleep(0.4)
+        self.gateway.synchronize_journals("a")
+        saved = next(e for e in self.deck["slides"][0]["elements"] if e["element_id"] == element)
+        self.assertEqual(saved["configuration"]["x"], 5000)
+
+    def test_offline_slide_creation_exposes_local_slide_for_browser(self) -> None:
+        self.gateway.set_online("a", False)
+        before = len(self.all_calls("a"))
+        code, body = self.gateway.slide_action("a", self.deck_id, "create_slide", None,
+            {"expected_deck_version": 1, "insert_after_slide_id": self.slide_id})
+        self.assertEqual((code, body["status"]), (200, "PENDING_SYNC"))
+        created = body["intention"]
+        self.assertIn("slide", created)
+        self.assertEqual(created["slide_id"], created["slide"]["metadata"]["slide_id"])
+        self.assertEqual(created["insert_after_slide_id"], self.slide_id)
+        self.assertEqual(len(self.all_calls("a")), before)
+
     def test_offline_sends_nothing_but_still_journals(self) -> None:
         code, body = self.gateway.set_online("a", False)
         self.assertEqual((code, body["status"], body["seat"]["online"]), (200, "OFFLINE", False))
@@ -1130,8 +1220,10 @@ class ChaosAndActivityTests(EditingFixture):
             self.assertEqual(self.gateway.chaos({"action": "kill", "target": "leader"})[1]["command"], "kill leader")
             self.assertEqual(self.gateway.chaos({"action": "partition", "minority": "n2"})[1]["command"],
                              "partition n2 / n1 n3")
+            self.assertEqual(self.gateway.chaos({"action": "pause", "target": "n1"})[1]["command"], "pause n1")
+            self.assertEqual(self.gateway.chaos({"action": "start", "target": "n3"})[1]["command"], "start n3")
             self.assertEqual(self.gateway.chaos({"action": "heal"})[1]["command"], "heal")
-        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_count, 5)
         self.assertNotIn("PORT", run.call_args.kwargs["env"], "a restarted replica must not take the gateway's port")
         # No pipes: a started replica must not inherit (and hold open) the gateway's output.
         self.assertNotIn("capture_output", run.call_args.kwargs)

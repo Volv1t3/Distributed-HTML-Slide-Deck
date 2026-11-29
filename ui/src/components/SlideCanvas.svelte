@@ -29,8 +29,8 @@
   let drag = $state<{ id: string; startX: number; startY: number; dx: number; dy: number } | null>(null);
 
   function lockLabel(lock: LockView): string {
-    if (lock.mine) return "You";
-    return lock.holder ? lock.holder.first_name : "Another client";
+    if (lock.mine) return "you";
+    return lock.holder ? lock.holder.first_name.toLowerCase() : "another client";
   }
 
   function point(event: PointerEvent): { x: number; y: number } {
@@ -43,7 +43,6 @@
   function pointerDown(event: PointerEvent, element: SlideElement): void {
     if (!editable) return;
     event.stopPropagation();
-    if (pending.get(element.element_id) === "create") return; // not in the cluster yet: nothing to lock
     if (element.element_id !== selectedId) {
       onSelect(element.element_id);
       return;

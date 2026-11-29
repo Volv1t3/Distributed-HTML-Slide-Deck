@@ -15,6 +15,12 @@ python3 cluster.py up --local            # three replicas
 python3 ui_gateway.py --chaos            # http://127.0.0.1:8080
 ```
 
+The cluster page always displays the controlled testing panel. When the gateway
+runs without `--chaos`, the buttons are disabled and the panel shows the enabling
+command. With `--chaos`, every replica offers kill, pause, and restart; the scenario
+panel offers leader failure, one-replica partition, and healing. Healing restores
+links and resumes paused replicas. Restart killed replicas separately.
+
 For UI development, run `npm run dev` in `ui/` while the gateway runs; Vite
 proxies `/api` to it.
 
@@ -54,8 +60,8 @@ activated. That cluster then keeps its earlier accounts and has no Santiago.
 
 Start from a clean cluster and the gateway with fault controls
 (`python3 ui_gateway.py --chaos`), then open http://127.0.0.1:8080. The top
-strip is the cluster: one lane per replica with its role, term, commit and
-applied index; the amber diamond marks the leader. The commit index lights up
+menu opens **view cluster status** on a separate page: one panel per replica
+with its role, term, commit and applied index; the amber diamond marks the leader. The commit index lights up
 whenever an entry commits.
 
 ### 1. Two people sign in
@@ -68,7 +74,9 @@ seat A while she is on seat B says the account is already signed in there.
 
 ### 2. Draft privately, then publish
 
-Sofia: type a name, **Create draft**.
+Sofia: **edit your presentations**, **create new deck**, type a name, **create draft**.
+The library shows first-slide previews. Opening a presentation enters the editor. Editing, properties, settings, sharing, and
+journal controls are above the canvas.
 
 *Expect:* the deck appears under **Drafts on this seat** with a Draft chip.
 Nothing commits; the commit index does not move. Add a rectangle and a text
@@ -103,8 +111,14 @@ change is one line in Sofia's **Activity** feed (`update_element · SAVED`).
 
 ### 5. Work offline
 
-Santiago selects an element, then switches his seat to **Offline** and edits
-it (or adds a shape).
+Santiago chooses **go offline**, then selects an element and edits it (or adds
+a shape). Selection and deselection are local while offline and make no lock RPC.
+Edits are durably queued in the gateway journal. For an element without a held
+token, the journal records a pending lock acquisition prerequisite; reconnecting
+must obtain a real fencing token before sending the dependent edits. A busy lock
+keeps the edits pending. Existing captured tokens retain their stale-token checks;
+version conflicts still require review. Multiple edits to a newly created offline
+element wait for its creation result and then use successive versions.
 
 *Expect:* a hatched offline banner; his edits show a dashed **Not sent**
 outline; the **Journal** lists them as *Waiting*. Sofia sees nothing. Back

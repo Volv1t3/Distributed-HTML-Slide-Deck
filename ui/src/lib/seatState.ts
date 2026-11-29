@@ -1,3 +1,4 @@
+import { projectedSlideIds } from "./pending";
 import type {
   AccessEvent, DeckList, DeckSummary, DeckView, DraftSummary, GatewayEvent, JournalView, LocksEvent, SeatId, SeatView,
   SlideElement, SlideEvent,
@@ -187,5 +188,27 @@ export function pendingCount(state: SeatState): number {
 
 /** The slide the pane is showing: the slide event's, which follows the gateway's fallback. */
 export function currentSlideId(state: SeatState): string | null {
+  if (state.deck) {
+    const ids = projectedSlideIds(state.deck, state.journal);
+    const local = state.viewSlideId;
+    if (local && ids.includes(local) && (state.journal?.intentions ?? [])
+        .some(i => i.operation === "create_slide" && i.slide_id === local &&
+          ["PENDING_SYNC", "IN_FLIGHT", "COMMITTED"].includes(i.lifecycle))) return local;
+    const current = state.slide?.slide_id ?? local;
+    return current && ids.includes(current) ? current : ids[0] ?? null;
+  }
   return state.slide?.slide_id ?? state.viewSlideId;
+}
+
+
+/** Render a queued slide locally; cached gateway fallback must not replace it. */
+export function visibleSlide(state: SeatState): SlideEvent | null {
+  const id = currentSlideId(state);
+  if (state.slide?.slide_id === id) return state.slide;
+  if (!state.deck || !id) return null;
+  const created = (state.journal?.intentions ?? [])
+    .find(i => i.operation === "create_slide" && i.slide_id === id && i.slide &&
+      ["PENDING_SYNC", "IN_FLIGHT", "COMMITTED"].includes(i.lifecycle));
+  return created?.slide ? {deck_id: state.deck.deck_id, slide_id: id, slide: created.slide,
+    deck_version: state.deck.deck_version, applied_index: state.deck.applied_index} : null;
 }

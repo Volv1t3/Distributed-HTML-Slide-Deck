@@ -8,7 +8,7 @@
   import type { SeatSession } from "../lib/session.svelte";
   import type { ShapeConfig, SlideElement, TextConfig } from "../lib/types";
 
-  let { session, element }: { session: SeatSession; element: SlideElement } = $props();
+  let { session, element, compact = false }: { session: SeatSession; element: SlideElement; compact?: boolean } = $props();
 
   const shape = $derived(isShapeKind(element.kind));
   let textForm = $state<TextForm | null>(null);
@@ -64,7 +64,7 @@
   }
 </script>
 
-<form class="panel" onsubmit={save} aria-label="Element properties">
+<form class="panel" class:compact class:shape onsubmit={save} aria-label="Element properties">
   <header>
     <span class="eyebrow">Editing</span>
     <strong>{label[element.kind] ?? element.kind}</strong>
@@ -72,7 +72,7 @@
   </header>
 
   {#if textForm}
-    <label class="field wide">Text<textarea bind:value={textForm.content} rows="3"></textarea></label>
+    <label class="field wide">Text<textarea bind:value={textForm.content} rows={compact ? 2 : 3}></textarea></label>
     <div class="fonts">
       <label class="field family">Fonts, in order of preference
         <input bind:value={textForm.fontFamilies} placeholder="Archivo, Helvetica Neue" />
@@ -168,6 +168,23 @@
   .styles legend { margin-bottom: 0.3rem; }
   .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
   .danger { background: var(--danger); border-color: var(--danger); }
-  .danger-text { color: var(--danger); border-color: var(--danger); }
+  .danger-text { color: var(--danger-ink); border-color: var(--danger); }
   .hint { margin: 0; font-size: 0.8rem; color: var(--graphite); }
+
+  .compact { border: 0; padding: 0; background: none; grid-template-columns: minmax(14rem,1fr) minmax(14rem,1fr) minmax(22rem,2fr); gap: 0.5rem 1rem; align-items: end; }
+  .compact header { grid-column: 1 / -1; }
+  .compact .wide { grid-column: 1; grid-row: 2 / 4; }
+  .compact .fonts { grid-column: 2; grid-row: 2; grid-template-columns: minmax(0,1fr) 7rem; }
+  .compact > .hint { display: none; }
+  .compact .grid { grid-column: 3; grid-row: 2; grid-template-columns: repeat(auto-fit,minmax(5rem,1fr)); }
+  .compact .styles { grid-column: 2 / 4; grid-row: 3; }
+  .compact.shape .grid { grid-column: 1 / -1; }
+  .compact .actions { grid-column: 1 / -1; }
+  .compact .field { font-size: 0.8rem; }
+  .compact .field input, .compact .field select, .compact textarea { padding: 0.3rem 0.45rem; }
+  .compact .button { padding: 0.3rem 0.75rem; font-size: 0.85rem; }
+  @container (max-width: 850px) {
+    .compact { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
+    .compact .wide, .compact .fonts, .compact .grid, .compact .styles, .compact .actions { grid-column: 1 / -1; grid-row: auto; }
+  }
 </style>

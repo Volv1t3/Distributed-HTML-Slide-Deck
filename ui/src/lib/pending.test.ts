@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { expectedVersion, overlayElements, unsettled } from "./pending";
-import type { IntentionSummary, JournalView, Lifecycle, SlideElement } from "./types";
+import { expectedVersion, overlayElements, unsettled, projectedSlideIds, expectedDeckVersion } from "./pending";
+import type { IntentionSummary, JournalView, Lifecycle, SlideElement, DeckView } from "./types";
 
 const rect = (id: string, x = 0, version = 1): SlideElement => ({
   element_id: id, kind: "rectangle", version,
@@ -75,5 +75,32 @@ describe("expectedVersion", () => {
       intention("NEEDS_MANUAL_RECONCILIATION", "update_element", { element_id: "a" }));
     expect(expectedVersion("a", 2, failed)).toBe(2);
     expect(unsettled(failed)).toEqual([]);
+  });
+});
+
+
+describe("offline slide structure", () => {
+  const deck: DeckView = {deck_id:"d",name:"deck",width_px:1280,height_px:720,
+    owner:{user_id:"u",first_name:"u",last_name:""},slide_ids:["s1","s2"],
+    deck_version:3,deck_settings_version:0,effective_access:"OWNER",access_version:1,applied_index:3};
+  it("projects insertions, ordering and deletion without mutating committed IDs", () => {
+    const queue = journal(
+      intention("PENDING_SYNC","create_slide",{slide_id:"local",insert_after_slide_id:"s1",expected_deck_version:3}),
+      intention("PENDING_SYNC","reorder_slides",{slide_ids:["local","s1","s2"],expected_deck_version:4}),
+      intention("PENDING_SYNC","delete_slide",{slide_id:"s2",expected_deck_version:5}),
+    );
+    expect(projectedSlideIds(deck,queue)).toEqual(["local","s1"]);
+    expect(deck.slide_ids).toEqual(["s1","s2"]);
+    expect(expectedDeckVersion(deck,queue)).toBe(6);
+  });
+  it("keeps just-committed slides until reads catch up without duplicating them", () => {
+    const queue = journal(intention("COMMITTED","create_slide",{
+      slide_id:"local",insert_after_slide_id:"s1",expected_deck_version:3,deck_version:4
+    }));
+    expect(projectedSlideIds(deck,queue)).toEqual(["s1","local","s2"]);
+    expect(projectedSlideIds({...deck,deck_version:4,slide_ids:["s1","local","s2"]},queue))
+      .toEqual(["s1","local","s2"]);
+    expect(projectedSlideIds(deck,journal(intention("REJECTED_FINAL","create_slide",{slide_id:"failed"}))))
+      .toEqual(["s1","s2"]);
   });
 });
